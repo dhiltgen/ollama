@@ -36,7 +36,78 @@ import (
 	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/version"
+	"github.com/ollama/ollama/x/cluster"
 )
+
+type psClusterRunner struct {
+	llm.LlamaServer
+	run cluster.RunStatus
+}
+
+func (r psClusterRunner) MemorySize() (uint64, uint64)  { return 40 << 30, 38 << 30 }
+func (r psClusterRunner) ContextLength() int            { return 4096 }
+func (r psClusterRunner) runStatus() *cluster.RunStatus { return &r.run }
+
+func TestPsHandlerReportsAllRankMemoryOrFails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	run := cluster.RunStatus{RunID: "run-1", Role: cluster.RolePrimary, Ranks: []cluster.RankMember{
+		{Rank: 0, Hostname: "primary", Fingerprint: "primary-key"},
+		{Rank: 1, Hostname: "peer-1", Fingerprint: "peer-1-key"},
+		{Rank: 2, Hostname: "peer-2", Fingerprint: "peer-2-key"},
+	}}
+	s := Server{sched: &Scheduler{loaded: map[string]*runnerRef{
+		"split": withModel(&runnerRef{llama: psClusterRunner{run: run}, expiresAt: time.Now().Add(time.Hour)},
+			&Model{ShortName: "split:latest"}),
+	}}}
+	request := func(read func(context.Context, string, string) (uint64, uint64, error)) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/ps", nil)
+		s.psHandler(c, read)
+		return w
+	}
+	w := request(func(_ context.Context, fingerprint, runID string) (uint64, uint64, error) {
+		if runID != run.RunID {
+			return 0, 0, fmt.Errorf("unexpected run %q", runID)
+		}
+		switch fingerprint {
+		case "peer-1-key":
+			return 50 << 30, 48 << 30, nil
+		case "peer-2-key":
+			return 60 << 30, 58 << 30, nil
+		default:
+			return 0, 0, fmt.Errorf("unexpected peer %q", fingerprint)
+		}
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("aggregate status = %d: %s", w.Code, w.Body.String())
+	}
+	var response api.ProcessResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Models) != 1 || response.Models[0].Size != 150<<30 || response.Models[0].SizeVRAM != 144<<30 {
+		t.Fatalf("aggregate models = %+v, want one 150/144 GiB model", response.Models)
+	}
+	w = request(func(_ context.Context, fingerprint, _ string) (uint64, uint64, error) {
+		if fingerprint == "peer-2-key" {
+			return 0, 0, errors.New("peer unavailable")
+		}
+		return 50 << 30, 48 << 30, nil
+	})
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "peer unavailable") || strings.Contains(w.Body.String(), "models") {
+		t.Fatalf("incomplete aggregate: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	w = request(func(_ context.Context, fingerprint, _ string) (uint64, uint64, error) {
+		if fingerprint == "peer-2-key" {
+			return 0, 0, nil
+		}
+		return 50 << 30, 48 << 30, nil
+	})
+	if w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), "models") {
+		t.Fatalf("zero-sized rank: HTTP %d: %s", w.Code, w.Body.String())
+	}
+}
 
 func TestGetExistingName(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())

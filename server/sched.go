@@ -27,6 +27,7 @@ import (
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlxrunner"
 	"github.com/ollama/ollama/types/model"
+	"github.com/ollama/ollama/x/cluster"
 )
 
 type LlmRequest struct {
@@ -59,6 +60,15 @@ type LlmRequest struct {
 	useMMapAuto bool
 
 	shift *bool
+
+	// server, when set, is a prebuilt runner to load in place of one created
+	// from the model (a rank served for another primary). spawned, when set,
+	// is closed once the runner process starts, before it is ready.
+	server  llm.LlamaServer
+	spawned chan struct{}
+
+	// peerSplit is set once this load's runner is a split across peers.
+	peerSplit bool
 }
 
 type Scheduler struct {
@@ -93,6 +103,13 @@ type Scheduler struct {
 	gpuBase      []ml.DeviceInfo
 	gpuSuspect   bool
 	runnerExited time.Time
+
+	// splitFn plans a split of a model across this device's private-link
+	// peers, where room is the most its own rank may hold. Nil without a cluster.
+	splitFn func(name string, numCtx int, room uint64) (llm.LlamaServer, error)
+	// yieldedFn's channel closes once the peer rank starts that a split load
+	// yielded to have been placed.
+	yieldedFn func() <-chan struct{}
 }
 
 // loadedModelsForName returns models still owned by loaded runners. The models
@@ -342,7 +359,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 						pending.gpusRead = true
 					} else {
 						logutil.Trace("refreshing GPU list", "model", pending.model.ModelPath)
-						gpus, pending.gpusRead = s.freeGPUs(ctx, runnersSnapshot, readGPUs)
+						gpus, pending.gpusRead = s.freeGPUs(ctx, runnersSnapshot, readGPUs || s.splitsAcrossPeers(pending))
 					}
 					logutil.Trace("refreshing system information", "model", pending.model.ModelPath)
 					systemInfo := s.getSystemInfoFn()
@@ -597,10 +614,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	var f *gguf.Model
 	loadGpus := gpus
 	var launchOpts api.Options
+	// spread: OLLAMA_SCHED_SPREAD splits a model across peers even when it fits here.
+	var spread bool
 
 	if llama == nil {
 		var err error
-		if !req.model.IsMLX() {
+		if req.server != nil {
+			llama = req.server
+		} else if !req.model.IsMLX() {
 			var loadErr error
 			f, loadErr = llm.LoadModel(req.model.ModelPath, 1024, req.model.ModelShardPaths...)
 			if loadErr != nil {
@@ -663,7 +684,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				}
 			}
 		} else {
-			llama, err = mlxrunner.NewClient(req.model.ShortName, req.opts.NumCtx, req.numCtxAuto)
+			modelName := req.model.ShortName
+			llama, err = mlxrunner.NewClient(modelName, req.opts.NumCtx, req.numCtxAuto)
+			spread = err == nil && s.splitFn != nil && req.opts.NumGPU != 0 && envconfig.SchedSpread()
 		}
 		if err != nil {
 			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
@@ -673,6 +696,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		}
 
 		s.activeLoading = llama
+	} else if req.server != nil {
+		if s.activeLoading != req.server {
+			panic(errors.New("attempting to load a different peer rank after eviction"))
+		}
 	} else {
 		wantPath := req.model.ModelPath
 		if wantPath == "" {
@@ -684,6 +711,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	}
 
 	s.loadedMu.Unlock()
+
+	if spread {
+		if split, err := s.splitAcrossPeers(llama, req, systemInfo, loadGpus); err != nil {
+			slog.Info("not splitting model across peers; loading on this device", "model", req.model.ShortName, "reason", err)
+		} else {
+			llama = split
+		}
+	}
 
 	systemTotalMemory := systemInfo.TotalMemory
 	systemFreeMemory := systemInfo.FreeMemory
@@ -704,16 +739,29 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
 	if errors.Is(err, mlxrunner.ErrDoesNotFit) && !req.gpusRead {
-		// Refuse only on a reading of the devices
+		// Refuse, or split across peers, only on a reading of the devices
 		return true
+	}
+	if errors.Is(err, mlxrunner.ErrDoesNotFit) && s.splitFn != nil && req.server == nil && !req.peerSplit {
+		// Nothing else is loaded and this device's GPUs cannot hold the model.
+		// Neither a peer's rank nor a split whose own rank does not fit is
+		// split again.
+		if split, splitErr := s.splitAcrossPeers(llama, req, systemInfo, loadGpus); splitErr != nil {
+			err = fmt.Errorf("%w; it cannot be split across peers: %v", err, splitErr)
+		} else {
+			llama = split
+			gpuIDs, err = llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
+		}
 	}
 	if err != nil {
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
 			if !requireFull {
 				// No other models loaded, yet we still don't fit, so report an error
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
-				s.activeLoading.Close()
+				llama.Close()
+				s.loadedMu.Lock()
 				s.activeLoading = nil
+				s.loadedMu.Unlock()
 				req.errCh <- err
 				return false
 			}
@@ -721,8 +769,18 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		}
 
 		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
-		s.activeLoading.Close()
+		llama.Close()
+		s.loadedMu.Lock()
 		s.activeLoading = nil
+		s.loadedMu.Unlock()
+		// A split that failed is closed; a retry may split again
+		req.peerSplit = false
+
+		if errors.Is(err, cluster.ErrYield) {
+			// A peer's split needs this device first; queue behind its rank.
+			go s.requeue(req, s.yieldedFn())
+			return false
+		}
 		s.rereadGPUs()
 
 		s.loadedMu.Lock()
@@ -754,7 +812,12 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		req.errCh <- err
 		return false
 	}
-	logTemplateSelection(req.model)
+	if req.spawned != nil {
+		close(req.spawned)
+	}
+	if req.server == nil {
+		logTemplateSelection(req.model)
+	}
 
 	// Determine if we have discrete GPUs which we should monitor VRAM usage on during shutdown
 	discreteGPUs := false
@@ -1940,17 +2003,22 @@ func (s *Scheduler) expireRunner(model *Model) {
 	s.loadedMu.Unlock()
 
 	for _, runner := range runners {
-		runner.refMu.Lock()
-		runner.expiresAt = time.Now()
-		if runner.expireTimer != nil {
-			runner.expireTimer.Stop()
-			runner.expireTimer = nil
-		}
-		runner.sessionDuration = 0
-		if runner.refCount <= 0 {
-			s.expiredCh <- runner
-		}
-		runner.refMu.Unlock()
+		s.expireNow(runner)
+	}
+}
+
+// expireNow unloads runner as soon as its requests finish.
+func (s *Scheduler) expireNow(runner *runnerRef) {
+	runner.refMu.Lock()
+	defer runner.refMu.Unlock()
+	runner.expiresAt = time.Now()
+	if runner.expireTimer != nil {
+		runner.expireTimer.Stop()
+		runner.expireTimer = nil
+	}
+	runner.sessionDuration = 0
+	if runner.refCount <= 0 {
+		s.expiredCh <- runner
 	}
 }
 
@@ -1963,6 +2031,7 @@ type loadedModel struct {
 	sizeVRAM      int64
 	contextLength int
 	expiresAt     time.Time
+	cluster       *cluster.RunStatus // set when the model is split across peers
 }
 
 // loadedModels returns a snapshot of the currently loaded models for status
@@ -1998,6 +2067,9 @@ func (s *Scheduler) loadedModels() []loadedModel {
 			total, vram := r.llama.MemorySize()
 			lm.size = int64(total)
 			lm.sizeVRAM = int64(vram)
+			if split, ok := r.llama.(interface{ runStatus() *cluster.RunStatus }); ok {
+				lm.cluster = split.runStatus()
+			}
 		}
 		// The scheduler waits to set expiresAt, so a model that is still
 		// loading may have the zero value. Estimate expiration from the

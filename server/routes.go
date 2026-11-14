@@ -53,6 +53,7 @@ import (
 	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/version"
+	"github.com/ollama/ollama/x/cluster"
 )
 
 const signinURLStr = "https://ollama.com/connect?name=%s&key=%s"
@@ -114,6 +115,15 @@ type Server struct {
 	defaultNumCtx int
 	requestLogger *inferenceRequestLogger
 	modelCaches   *modelCaches
+	clusterNode   *cluster.Node
+	clusterRanks  *clusterRankHost
+	clusterLinks  []cluster.Link
+	clusterTrust  *cluster.TrustStore
+	clusterKey    string
+	clusterError  string
+	// apiHandler serves requests a split secondary forwards here; set
+	// before the cluster node starts.
+	apiHandler http.Handler
 }
 
 func init() {
@@ -354,6 +364,10 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		return
 	} else {
 		req.Runner = runner
+	}
+
+	if s.forwardToPrimary(c, "generate", modelRef.Name, req.Runner, &req.Model, &req) {
+		return
 	}
 
 	m, err := s.getExistingModelForRunner(modelRef.Name.String(), req.Runner)
@@ -1822,6 +1836,11 @@ func (s *Server) ShowHandler(c *gin.Context) {
 		return
 	}
 
+	// A device serving a rank of a split need not hold the model itself.
+	if s.forwardToPrimary(c, "show", modelRef.Name, req.Runner, &req.Model, &req) {
+		return
+	}
+
 	name := modelRef.Name
 	name, err = getExistingName(name)
 	if err != nil {
@@ -2434,6 +2453,9 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.HEAD("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": version.Version}) })
 	r.GET("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": version.Version}) })
 	r.GET("/api/status", s.StatusHandler)
+	r.GET("/api/cluster/status", s.ClusterStatusHandler)
+	r.POST("/api/cluster/trust", func(c *gin.Context) { s.clusterTrustHandler(c, true) })
+	r.POST("/api/cluster/untrust", func(c *gin.Context) { s.clusterTrustHandler(c, false) })
 	// Codex uses this existing Ollama listener for both native and Ollama
 	// models. The proxy selects the upstream per request.
 	r.Any(proxy.CodexDesktopPathPrefix+"/*path", gin.WrapH(codexDesktopProxy))
@@ -2566,6 +2588,7 @@ func Serve(ln net.Listener) error {
 	if err != nil {
 		return err
 	}
+	s.apiHandler = h
 
 	http.Handle("/", h)
 
@@ -2573,6 +2596,17 @@ func Serve(ln net.Listener) error {
 	schedCtx, schedDone := context.WithCancel(ctx)
 	sched := InitScheduler(schedCtx)
 	s.sched = sched
+	// The peer service uses the scheduler as soon as it starts.
+	if envconfig.Cluster() {
+		if err := s.startCluster(ctx); err != nil {
+			s.clusterError = err.Error()
+			slog.Warn("cluster peer service unavailable", "error", err)
+		}
+		if s.clusterNode != nil {
+			defer s.clusterNode.Close()
+			sched.splitAcross(s.clusterNode)
+		}
+	}
 	s.modelCaches.Start(ctx)
 
 	slog.Info(fmt.Sprintf("Listening on %s (version %s)", ln.Addr(), version.Version))
@@ -2853,6 +2887,14 @@ func (s *Server) SignoutHandler(c *gin.Context) {
 }
 
 func (s *Server) PsHandler(c *gin.Context) {
+	var peerMemory rankMemoryFunc
+	if s.clusterNode != nil {
+		peerMemory = s.clusterNode.PeerRankMemory
+	}
+	s.psHandler(c, peerMemory)
+}
+
+func (s *Server) psHandler(c *gin.Context, peerMemory rankMemoryFunc) {
 	models := []api.ProcessModelResponse{}
 
 	for _, v := range s.sched.loadedModels() {
@@ -2861,6 +2903,9 @@ func (s *Server) PsHandler(c *gin.Context) {
 		digest := m.ManifestDigest
 		if digest == "" {
 			digest = m.Digest
+		}
+		if digest == "" && v.cluster != nil {
+			digest = v.cluster.ModelDigest
 		}
 		runner := v.runner
 		if runner == "" {
@@ -2887,17 +2932,28 @@ func (s *Server) PsHandler(c *gin.Context) {
 			// Speech-only models have no text context.
 			contextLength = 0
 		}
+		size, sizeVRAM := v.size, v.sizeVRAM
+		if v.cluster != nil && v.cluster.Role == cluster.RolePrimary {
+			// The scheduler counts only this device's share.
+			var err error
+			size, sizeVRAM, err = clusterResidentSize(c.Request.Context(), v.cluster, size, sizeVRAM, peerMemory)
+			if err != nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": fmt.Sprintf("cluster memory unavailable: %v", err)})
+				return
+			}
+		}
 
 		mr := api.ProcessModelResponse{
 			Model:         displayName,
 			Name:          displayName,
-			Size:          v.size,
-			SizeVRAM:      v.sizeVRAM,
+			Size:          size,
+			SizeVRAM:      sizeVRAM,
 			Digest:        digest,
 			Details:       modelDetails,
 			ExpiresAt:     v.expiresAt,
 			ContextLength: contextLength,
 			Runner:        runner,
+			Cluster:       processCluster(v.cluster),
 		}
 
 		models = append(models, mr)
@@ -3125,6 +3181,10 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	} else {
 		req.Runner = runner
+	}
+
+	if s.forwardToPrimary(c, "chat", modelRef.Name, req.Runner, &req.Model, &req) {
+		return
 	}
 
 	m, err := s.getExistingModelForRunner(modelRef.Name.String(), req.Runner)

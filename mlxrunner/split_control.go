@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -38,7 +39,7 @@ func (r *Runner) connectControl(ln net.Listener, addr string) error {
 		}
 		r.control = link
 	} else {
-		link, err := serveRounds(ln, r.leader())
+		link, err := serveRounds(ln, r.leader(), splitRankLost)
 		if err != nil {
 			return fmt.Errorf("connect split ranks: %w", err)
 		}
@@ -83,9 +84,19 @@ type received struct {
 	err   error
 }
 
+// splitRankLost stops a leader whose follower has gone: every collective would
+// wait on it, possibly on another machine where its process no longer runs.
+func splitRankLost(rank int) {
+	slog.Error("split rank disconnected; stopping the split", "rank", rank)
+	// The server reports a runner's last status-error line as its failure.
+	fmt.Fprintf(os.Stderr, "error: split rank %d disconnected\n", rank)
+	os.Exit(1)
+}
+
 // serveRounds serves rounds on ln until follower ranks 0 through followers-1
-// have each connected once.
-func serveRounds(ln net.Listener, followers int) (*httpRounds, error) {
+// have each connected once. lost hears of a follower that drops its stream
+// before the leader ends it.
+func serveRounds(ln net.Listener, followers int, lost func(rank int)) (*httpRounds, error) {
 	l := &httpRounds{joined: make([]bool, followers)}
 	joined := make(chan *roundStream)
 	mux := http.NewServeMux()
@@ -116,7 +127,17 @@ func serveRounds(ln net.Listener, followers int) (*httpRounds, error) {
 		}
 		// The leader writes this response until it closes done, so the
 		// handler outlives every write.
-		<-s.done
+		select {
+		case <-s.done:
+		case <-req.Context().Done():
+			l.mu.Lock()
+			ended := l.closed
+			l.mu.Unlock()
+			if !ended {
+				lost(rank)
+			}
+			<-s.done
+		}
 	})
 	l.server = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = l.server.Serve(ln) }()

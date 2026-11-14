@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -30,6 +31,15 @@ func Open(modelName string) (*Root, error) {
 	m, err := manifest.ParseNamedManifest(modeltypes.ParseName(modelName))
 	if err != nil {
 		return nil, err
+	}
+	return OpenManifest(m)
+}
+
+// OpenManifest opens an already-parsed manifest, such as one a cluster rank
+// receives from its primary instead of reading from the local store.
+func OpenManifest(m *manifest.Manifest) (*Root, error) {
+	if m == nil {
+		return nil, errors.New("missing model manifest")
 	}
 
 	root := &Root{

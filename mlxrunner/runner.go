@@ -153,7 +153,25 @@ type Runner struct {
 }
 
 func (r *Runner) Load(modelName string) error {
-	weights, err := r.loadModel(modelName)
+	root, err := model.Open(modelName)
+	if err != nil {
+		return err
+	}
+	return r.load(root)
+}
+
+// LoadManifest loads a model from a manifest this device has not registered,
+// as a cluster rank does.
+func (r *Runner) LoadManifest(source *manifest.Manifest) error {
+	root, err := model.OpenManifest(source)
+	if err != nil {
+		return err
+	}
+	return r.load(root)
+}
+
+func (r *Runner) load(root *model.Root) error {
+	weights, err := r.loadModel(root)
 	if err != nil {
 		return err
 	}
@@ -170,14 +188,8 @@ func (r *Runner) Load(modelName string) error {
 	return nil
 }
 
-func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
+func (r *Runner) loadModel(root *model.Root) (weights []*mlx.Array, err error) {
 	weights = mlx.ScopedArrays(func() []*mlx.Array {
-		root, e := model.Open(modelName)
-		if e != nil {
-			err = e
-			return nil
-		}
-
 		m, e := model.New(root)
 		if e != nil {
 			err = e

@@ -45,6 +45,8 @@ type Client struct {
 	embeddingDimensions atomic.Value // []int
 	done                chan struct{}
 	doneErr             error // valid after done is closed
+	stopping            chan struct{}
+	stopOnce            sync.Once
 	client              *http.Client
 	status              *llm.StatusWriter
 	mu                  sync.Mutex
@@ -60,6 +62,8 @@ type Client struct {
 	followers []*Client
 	// gpu is the one GPU this runner computes on; nil when it uses none.
 	gpu *ml.DeviceID
+	// launch is this runner's rank of a split across private-link peers.
+	launch *RankLaunch
 }
 
 var runnerShutdownTimeout = 5 * time.Second
@@ -87,6 +91,7 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
 		softContextLength: softContextLength,
 		numCtxAuto:        numCtxAuto,
 		done:              make(chan struct{}),
+		stopping:          make(chan struct{}),
 		client:            http.DefaultClient,
 	}
 
@@ -175,7 +180,8 @@ type CompletionResponse struct {
 
 // Close asks the subprocess to stop, with a deadline for unresponsive runners.
 func (c *Client) Close() error {
-	if len(c.followers) > 0 {
+	c.markStopping()
+	if len(c.followers) > 0 || c.leadsCluster() {
 		// Mark the split closing before its ranks exit, which would read as a crash.
 		c.mu.Lock()
 		c.closed = true
@@ -197,6 +203,10 @@ func (c *Client) Close() error {
 			follower.kill()
 			follower.Close()
 		}
+		c.kill()
+	} else if c.launch != nil {
+		// A peer's following rank ignores its control pipe; it ends with its
+		// leader's round stream, or now when its own daemon closes it.
 		c.kill()
 	}
 	c.mu.Lock()
@@ -530,6 +540,18 @@ func (c *Client) GetPort() int {
 	return c.port
 }
 
+// Stopping closes once the runner is being stopped or its process has exited.
+// A CUDA process can take seconds to exit after it is killed.
+func (c *Client) Stopping() <-chan struct{} { return c.stopping }
+
+func (c *Client) markStopping() {
+	c.stopOnce.Do(func() {
+		if c.stopping != nil {
+			close(c.stopping)
+		}
+	})
+}
+
 // HasExited implements llm.LlamaServer.
 func (c *Client) HasExited() bool {
 	for _, follower := range c.followers {
@@ -561,7 +583,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 		gpu := roomiest(gpus, room)
 		available, overhead := loadMemory(systemInfo, gpu, requireFull)
 		var splitErr error
-		if modelSize > available || envconfig.SchedSpread() {
+		if c.launch == nil && (modelSize > available || envconfig.SchedSpread()) {
 			split, kind, err := c.planSplit(gpus, room)
 			if err != nil {
 				slog.Info("not splitting model across GPUs", "model", c.modelName, "reason", err)
@@ -621,6 +643,27 @@ func roomiest(gpus []ml.DeviceInfo, room func(ml.DeviceInfo) uint64) ml.DeviceIn
 	return best
 }
 
+// RankRoom is the most memory one rank of a split across peers could load
+// into here. A rank runs on one GPU, so it is the room on the best GPU MLX
+// runs on: free now, plus reclaimable, what held says loaded models occupy
+// there and a rank's load would evict.
+func RankRoom(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, held func(ml.DeviceID) uint64) (free, reclaimable uint64) {
+	for _, gpu := range runnableGPUs(gpus) {
+		if gpu.Library != "Metal" && gpu.Library != "CUDA" {
+			continue
+		}
+		room, _ := loadMemory(systemInfo, gpu, true)
+		var evictable uint64
+		if held != nil {
+			evictable = held(gpu.DeviceID)
+		}
+		if room+evictable > free+reclaimable {
+			free, reclaimable = room, evictable
+		}
+	}
+	return free, reclaimable
+}
+
 // loadMemory is the memory available to load a model on gpu after the
 // backend's overhead.
 func loadMemory(systemInfo ml.SystemInfo, gpu ml.DeviceInfo, requireFull bool) (available, overhead uint64) {
@@ -674,6 +717,18 @@ func (c *Client) start(gpus []ml.DeviceInfo) error {
 			setEnv(cmd, k, v)
 		}
 	}
+	var rankProc *rankProcess
+	if c.launch != nil {
+		if rankProc, err = c.launch.configure(cmd, port); err != nil {
+			return err
+		}
+	}
+	started := false
+	defer func() {
+		if !started {
+			rankProc.exited()
+		}
+	}()
 	loadedLibraryPath, err := mlx.LoadedLibraryPath()
 	if err != nil {
 		return fmt.Errorf("unable to determine loaded MLX library path: %w", err)
@@ -756,13 +811,17 @@ func (c *Client) start(gpus []ml.DeviceInfo) error {
 		_ = cmd.Wait()
 		return fmt.Errorf("assign mlx runner to runner job: %w", err)
 	}
+	started = true
+	rankProc.started()
 	c.cmd = cmd
 	c.stdin = stdin
 
 	// Reap subprocess when it exits
 	go func() {
 		c.doneErr = cmd.Wait()
+		rankProc.exited()
 		close(c.done)
+		c.markStopping()
 	}()
 
 	return nil

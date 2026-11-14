@@ -20,6 +20,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/logutil"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxthread"
 	"github.com/ollama/ollama/mlxrunner/sample"
@@ -29,13 +30,17 @@ func Execute(args []string) error {
 	slog.SetDefault(logutil.NewLogger(os.Stderr, envconfig.LogLevel()))
 
 	var (
-		modelName   string
-		port        int
-		contextHint int
-		parentPipe  bool
-		backend     string
-		kind        string
-		control     string
+		modelName      string
+		port           int
+		contextHint    int
+		parentPipe     bool
+		backend        string
+		kind           string
+		control        string
+		stage          int
+		manifestFile   string
+		manifestDigest string
+		parentWatchFD  int
 	)
 
 	flagSet := flag.NewFlagSet("mlxrunner", flag.ExitOnError)
@@ -43,11 +48,44 @@ func Execute(args []string) error {
 	flagSet.IntVar(&port, "port", 0, "Port to listen on")
 	flagSet.IntVar(&contextHint, "ctx-size", 0, "Context size for automatic parallelism estimation")
 	flagSet.BoolVar(&parentPipe, "parent-pipe", false, "Stop when the parent closes stdin")
-	flagSet.StringVar(&backend, "distributed", "", "Run one rank of a split with this MLX distributed backend")
+	flagSet.StringVar(&backend, "distributed", "", "Run one rank of a split with this MLX distributed backend (nccl, jaccl, ring)")
 	flagSet.StringVar(&kind, "split", string(splitLayer), "How the split cuts the model: layer or tensor")
 	flagSet.StringVar(&control, "split-control", "", "Address the split's leader sends its rounds from")
+	flagSet.IntVar(&stage, "split-stage", -1, "This rank's place in the split's layer order, when it differs from its backend rank")
+	flagSet.StringVar(&manifestFile, "manifest-file", "", "Load the model from this verified manifest file")
+	flagSet.StringVar(&manifestDigest, "model-digest", "", "SHA-256 digest of the manifest file")
+	flagSet.IntVar(&parentWatchFD, "parent-watch-fd", -1, "Internal parent-lifetime pipe")
 	_ = flagSet.Bool("verbose", false, "Enable debug logging")
 	flagSet.Parse(args)
+
+	if parentWatchFD >= 0 {
+		if err := watchParent(parentWatchFD); err != nil {
+			return err
+		}
+	}
+	switch backend {
+	case "", "nccl", "jaccl", "ring":
+	default:
+		return fmt.Errorf("unsupported distributed backend %q", backend)
+	}
+	var source *manifest.Manifest
+	if manifestFile != "" {
+		if modelName != "" || manifestDigest == "" {
+			return errors.New("manifest-file requires model-digest and no model name")
+		}
+		f, err := os.Open(manifestFile)
+		if err != nil {
+			return err
+		}
+		source, err = readManifest(f, manifestDigest)
+		f.Close()
+		if err != nil {
+			return err
+		}
+	} else if manifestDigest != "" {
+		return errors.New("model-digest requires manifest-file")
+	}
+
 	runnerCtx, cancelRunner := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancelRunner()
 	if parentPipe {
@@ -59,14 +97,14 @@ func Execute(args []string) error {
 		}()
 	}
 
-	if err := run(runnerCtx, modelName, port, contextHint, backend, kind, control); err != nil {
+	if err := run(runnerCtx, modelName, source, port, contextHint, backend, kind, control, stage); err != nil {
 		return err
 	}
 	slog.Info("MLX runner stopped")
 	return finishProcess()
 }
 
-func run(runnerCtx context.Context, modelName string, port, contextHint int, backend, kind, control string) error {
+func run(runnerCtx context.Context, modelName string, source *manifest.Manifest, port, contextHint int, backend, kind, control string, stage int) error {
 	var group *mlx.DistributedGroup
 	var controlListener net.Listener
 	worker, err := mlxthread.Start("mlxrunner", func() error {
@@ -96,6 +134,11 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int, bac
 			var err error
 			if group, err = mlx.InitDistributed(backend); err != nil {
 				return err
+			}
+			if stage >= 0 {
+				if err := group.Renumber(stage); err != nil {
+					return err
+				}
 			}
 			slog.Info("MLX distributed group initialized", "backend", backend, "rank", group.Rank(), "size", group.Size())
 			if control == "" {
@@ -135,6 +178,9 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int, bac
 	}
 
 	if err := worker.Do(runnerCtx, func() error {
+		if source != nil {
+			return runner.LoadManifest(source)
+		}
 		return runner.Load(modelName)
 	}); err != nil {
 		return err

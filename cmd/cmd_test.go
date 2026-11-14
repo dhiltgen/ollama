@@ -987,47 +987,69 @@ func TestRunEmbeddingModel(t *testing.T) {
 }
 
 func TestListRunningHandlerShowsRunner(t *testing.T) {
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/ps" || r.Method != http.MethodGet {
-			http.NotFound(w, r)
-			return
-		}
-
-		if err := json.NewEncoder(w).Encode(api.ProcessResponse{
-			Models: []api.ProcessModelResponse{
-				{
-					Name:          "test-model:latest",
-					Model:         "test-model:latest",
-					Digest:        "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
-					Size:          1024,
-					SizeVRAM:      1024,
-					ContextLength: 4096,
-					Runner:        "mlx",
-					ExpiresAt:     time.Now().Add(time.Hour),
-				},
-			},
-		}); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	}))
-	t.Setenv("OLLAMA_HOST", mockServer.URL)
-	t.Cleanup(mockServer.Close)
-
-	cmd := &cobra.Command{}
-	cmd.SetContext(t.Context())
-
-	var err error
-	got := captureStdout(t, func() {
-		err = ListRunningHandler(cmd, nil)
-	})
-	if err != nil {
-		t.Fatal(err)
+	split := &api.ProcessCluster{Role: "primary", Transport: "nccl", Ranks: []api.ProcessClusterRank{{Rank: 0, Host: "spark-a"}, {Rank: 1, Host: "spark-b"}}}
+	secondary := &api.ProcessCluster{Role: "secondary", Transport: "nccl", Ranks: split.Ranks}
+	tests := []struct {
+		name    string
+		cluster *api.ProcessCluster
+		want    []string
+		notWant []string
+	}{
+		{"local", nil, []string{"CONTEXT", "RUNNER", "abcdef123456", "mlx"}, []string{"CLUSTER"}},
+		{"split", split, []string{"RUNNER", "CLUSTER", "primary + spark-b (nccl)", "1.0 KB"}, []string{"(local)"}},
+		{"secondary", secondary, []string{"RUNNER", "CLUSTER", "(local)"}, nil},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/ps" || r.Method != http.MethodGet {
+					http.NotFound(w, r)
+					return
+				}
 
-	for _, want := range []string{"CONTEXT", "RUNNER", "abcdef123456", "mlx"} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("output missing %q:\n%s", want, got)
-		}
+				if err := json.NewEncoder(w).Encode(api.ProcessResponse{
+					Models: []api.ProcessModelResponse{
+						{
+							Name:          "test-model:latest",
+							Model:         "test-model:latest",
+							Digest:        "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+							Size:          1024,
+							SizeVRAM:      1024,
+							ContextLength: 4096,
+							Runner:        "mlx",
+							ExpiresAt:     time.Now().Add(time.Hour),
+							Cluster:       tt.cluster,
+						},
+					},
+				}); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+				}
+			}))
+			t.Setenv("OLLAMA_HOST", mockServer.URL)
+			t.Cleanup(mockServer.Close)
+
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+
+			var err error
+			got := captureStdout(t, func() {
+				err = ListRunningHandler(cmd, nil)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, want := range tt.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("output missing %q:\n%s", want, got)
+				}
+			}
+			for _, notWant := range tt.notWant {
+				if strings.Contains(got, notWant) {
+					t.Errorf("output has %q:\n%s", notWant, got)
+				}
+			}
+		})
 	}
 }
 

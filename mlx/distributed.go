@@ -13,6 +13,11 @@ import (
 // used and closed on the thread that initialized it.
 type DistributedGroup struct {
 	ctx C.mlx_distributed_group
+	// rank is this process's place in the group as Rank reports it, which
+	// Renumber can change from the backend's own numbering.
+	rank int
+	// Metal has no GPU collectives; JACCL and ring communicate on the CPU.
+	cpuStream *Stream
 }
 
 // DistributedAvailable reports whether this MLX build includes backend.
@@ -37,27 +42,54 @@ func InitDistributed(backend string) (*DistributedGroup, error) {
 		group.Close()
 		return nil, err
 	}
+	var rank C.int
+	mlxCheck(C.mlx_distributed_group_get_rank(&rank, group.ctx))
+	group.rank = int(rank)
+	if backend != "nccl" {
+		group.cpuStream = &Stream{ctx: C.mlx_default_cpu_stream_new()}
+	}
 	return group, nil
 }
 
 func (g *DistributedGroup) Close() {
-	if g == nil || g.ctx.ctx == nil {
+	if g == nil {
 		return
 	}
-	mlxCheck(C.mlx_distributed_group_free(g.ctx))
-	g.ctx.ctx = nil
+	if g.cpuStream != nil {
+		freeStream(g.cpuStream.ctx)
+		g.cpuStream = nil
+	}
+	if g.ctx.ctx != nil {
+		mlxCheck(C.mlx_distributed_group_free(g.ctx))
+		g.ctx.ctx = nil
+	}
 }
 
-func (g *DistributedGroup) Rank() int {
-	var rank C.int
-	mlxCheck(C.mlx_distributed_group_get_rank(&rank, g.ctx))
-	return int(rank)
-}
+func (g *DistributedGroup) Rank() int { return g.rank }
 
 func (g *DistributedGroup) Size() int {
 	var size C.int
 	mlxCheck(C.mlx_distributed_group_get_size(&size, g.ctx))
 	return int(size)
+}
+
+// Renumber makes this process rank of the group for every caller of Rank. The
+// group's collectives are sums, which no rank's number changes, so every
+// process renumbering to a distinct rank leaves them intact; the backend keeps
+// its own numbering only to form the group.
+func (g *DistributedGroup) Renumber(rank int) error {
+	if rank < 0 || rank >= g.Size() {
+		return fmt.Errorf("mlx: rank %d is outside a group of %d", rank, g.Size())
+	}
+	g.rank = rank
+	return nil
+}
+
+func (g *DistributedGroup) stream() Stream {
+	if g.cpuStream != nil {
+		return *g.cpuStream
+	}
+	return DefaultStream()
 }
 
 // Collectives must run in the same order on every rank. CUDA graphs order
@@ -83,14 +115,14 @@ func After(x, dep *Array) *Array {
 // and dtype.
 func (g *DistributedGroup) AllSum(x *Array) *Array {
 	out := New("ALL_SUM")
-	mlxCheck(C.mlx_distributed_all_sum(&out.ctx, x.ctx, g.ctx, DefaultStream().ctx))
+	mlxCheck(C.mlx_distributed_all_sum(&out.ctx, x.ctx, g.ctx, g.stream().ctx))
 	return out
 }
 
 // AllGather joins every rank's x along the first axis in rank order.
 func (g *DistributedGroup) AllGather(x *Array) *Array {
 	out := New("ALL_GATHER")
-	mlxCheck(C.mlx_distributed_all_gather(&out.ctx, x.ctx, g.ctx, DefaultStream().ctx))
+	mlxCheck(C.mlx_distributed_all_gather(&out.ctx, x.ctx, g.ctx, g.stream().ctx))
 	return out
 }
 

@@ -737,6 +737,33 @@ components:
         context_length:
           type: integer
           description: Context length for the running model
+        cluster:
+          type: object
+          description: >-
+            Present when the model is split across private-link peers
+            (experimental). On the primary, `size` and `size_vram` include every
+            peer's share; on a secondary they are that machine's share.
+          properties:
+            role:
+              type: string
+              enum: [primary, secondary]
+              description: Whether this machine serves the model's requests
+            rank:
+              type: integer
+              description: This machine's rank in the split; the primary is rank 0
+            transport:
+              type: string
+              description: How the machines exchange data, such as `jaccl`, `nccl` or `ring`
+            ranks:
+              type: array
+              description: The machines holding the model, in rank order
+              items:
+                type: object
+                properties:
+                  rank:
+                    type: integer
+                  host:
+                    type: string
     PsResponse:
       type: object
       properties:

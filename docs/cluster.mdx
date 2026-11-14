@@ -1,0 +1,68 @@
+---
+title: Clustering
+---
+
+<Note>
+  Clustering is experimental. Its commands, API and behavior may change.
+</Note>
+
+Ollama can run an MLX model that is too large for one machine by splitting it across machines joined by private links. Each machine holds some of the model's layers, and the machine that received the request serves it.
+
+## Requirements
+
+- Every machine runs the same version of Ollama.
+- The model is an MLX model. Only the machine that loads it needs to have pulled it: the others copy the layers they hold over the link.
+- The machines are joined by private links:
+  - **macOS**: Thunderbolt cables between Apple silicon Macs. Each Thunderbolt port in use needs its own private IPv4 address, so it must not be a member of the Thunderbolt Bridge, and it must not carry the default route. Thunderbolt 5 ports with RDMA enabled on both ends are used over RDMA; other ports use TCP.
+  - **Linux**: NVIDIA ConnectX network ports between NVIDIA GPU systems, each with a private IPv4 address and no default route.
+
+A private address is one in `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`. A port that has only a self-assigned `169.254` address shows as `unconfigured` and is not used.
+
+Ollama looks for private links when it starts. Restart it after connecting or reconfiguring a cable.
+
+## Enable clustering
+
+Start Ollama with `OLLAMA_CLUSTER=1` on every machine:
+
+```shell
+OLLAMA_CLUSTER=1 ollama serve
+```
+
+Machines find each other over the private links, on port 11435. That port listens only on private-link addresses.
+
+## Trust peers
+
+A machine only shares work with peers it trusts. Trust another machine by its public key, then do the same on that machine:
+
+```shell
+ollama cluster trust $(ssh other-host cat .ollama/id_ed25519.pub)
+```
+
+`ollama cluster untrust` with the same key stops trusting it.
+
+`ollama cluster status` lists the links, the peers found on them, and the GPUs of this machine and its connected peers:
+
+```shell
+ollama cluster status
+```
+
+## Run a model
+
+Run a model as usual. Ollama first tries to load it on this machine's GPUs, unloading idle models if needed. If it still does not fit, Ollama splits it across the fewest trusted peers that can hold it.
+
+`ollama ps` shows a split model on every machine that holds part of it. The machine that loaded the model reports the memory used on all machines; the others report their own share. Requests for the model sent to another machine in the split are forwarded to the machine that loaded it, unless that machine has a different model of its own under the same name, which it answers itself.
+
+Setting `OLLAMA_SCHED_SPREAD=1` along with `OLLAMA_CLUSTER=1` splits MLX models across all connected peers even when they fit on one machine.
+
+## API
+
+`GET /api/ps` includes a `cluster` object for a split model. The following routes are experimental and are available only when `OLLAMA_CLUSTER=1` is set:
+
+- `GET /api/cluster/status` returns the links, peers, GPUs and split models that `ollama cluster status` shows.
+- `POST /api/cluster/trust` and `POST /api/cluster/untrust` take `{"peer": "<public key>"}`.
+
+## Limitations
+
+- A split model stops if any machine holding it becomes unreachable. The next request loads it again.
+- `GET /api/ps` on the machine that loaded a split model answers `503` while one of the other machines cannot report its memory, which can last up to 30 seconds after that machine is lost.
+- Only chat, generate and show requests are forwarded from other machines in a split.

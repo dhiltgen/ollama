@@ -1805,6 +1805,22 @@ A single JSON object will be returned.
 }
 ```
 
+A model split across private-link peers (experimental, see [Clustering](./cluster.mdx)) also has a `cluster` object:
+
+```json
+"cluster": {
+  "role": "primary",
+  "rank": 0,
+  "transport": "jaccl",
+  "ranks": [
+    { "rank": 0, "host": "studio1" },
+    { "rank": 1, "host": "studio2" }
+  ]
+}
+```
+
+On the primary, `size` and `size_vram` include every peer's share of the model. On a secondary they are that machine's share.
+
 ## Generate Embedding
 
 > Note: this endpoint has been superseded by `/api/embed`

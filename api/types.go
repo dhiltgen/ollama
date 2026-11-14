@@ -1079,6 +1079,26 @@ type ProcessModelResponse struct {
 	SizeVRAM      int64        `json:"size_vram"`
 	ContextLength int          `json:"context_length"`
 	Runner        string       `json:"runner,omitempty"`
+	// Cluster is set when the model runs split across peers. On the primary,
+	// Size and SizeVRAM include every rank; on a secondary they are local.
+	Cluster *ProcessCluster `json:"cluster,omitempty"`
+}
+
+// ProcessCluster describes a model split across peers, as seen by one of them.
+type ProcessCluster struct {
+	// Role is "primary" on the host that serves the model's requests and
+	// "secondary" on the others.
+	Role string `json:"role"`
+	// Rank is this host's rank; the primary is rank 0.
+	Rank      int                  `json:"rank"`
+	Transport string               `json:"transport,omitempty"`
+	Ranks     []ProcessClusterRank `json:"ranks"`
+}
+
+// ProcessClusterRank is one host in a split model, in rank order.
+type ProcessClusterRank struct {
+	Rank int    `json:"rank"`
+	Host string `json:"host"`
 }
 
 type TokenResponse struct {

@@ -57,6 +57,7 @@ import (
 	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/types/syncmap"
 	"github.com/ollama/ollama/version"
+	"github.com/ollama/ollama/x/cluster"
 )
 
 func init() {
@@ -1262,9 +1263,17 @@ func ListRunningHandler(cmd *cobra.Command, args []string) error {
 	}
 
 	var data [][]string
+	clustered := false
 
 	for _, m := range models.Models {
 		if len(args) == 0 || strings.HasPrefix(m.Name, args[0]) {
+			clustered = clustered || m.Cluster != nil
+			size := format.HumanBytes(m.Size)
+			secondary := m.Cluster != nil && m.Cluster.Role == cluster.RoleSecondary
+			if secondary {
+				// A secondary knows only its own share of the split.
+				size += " (local)"
+			}
 			var procStr string
 			switch {
 			case m.SizeVRAM == 0:
@@ -1281,21 +1290,33 @@ func ListRunningHandler(cmd *cobra.Command, args []string) error {
 
 			var until string
 			delta := time.Since(m.ExpiresAt)
-			if delta > 0 {
+			switch {
+			case secondary:
+				// The primary owns keep-alive for the whole split.
+				until = "via " + clusterPrimary(m.Cluster)
+			case delta > 0:
 				until = "Stopping..."
-			} else {
+			default:
 				until = format.HumanTime(m.ExpiresAt, "Never")
 			}
 			ctxStr := "-"
 			if m.ContextLength > 0 {
 				ctxStr = strconv.Itoa(m.ContextLength)
 			}
-			data = append(data, []string{m.Name, m.Digest[:12], format.HumanBytes(m.Size), procStr, ctxStr, m.Runner, until})
+			data = append(data, []string{m.Name, m.Digest[:min(12, len(m.Digest))], size, procStr, ctxStr, m.Runner, until, clusterSummary(m.Cluster)})
 		}
 	}
 
+	header := []string{"NAME", "ID", "SIZE", "PROCESSOR", "CONTEXT", "RUNNER", "UNTIL", "CLUSTER"}
+	if !clustered {
+		header = header[:len(header)-1]
+		for i := range data {
+			data[i] = data[i][:len(header)]
+		}
+	}
 	table := tablewriter.NewWriter(os.Stdout)
-	table.SetHeader([]string{"NAME", "ID", "SIZE", "PROCESSOR", "CONTEXT", "RUNNER", "UNTIL"})
+	table.SetHeader(header)
+	table.SetAutoWrapText(false)
 	table.SetHeaderAlignment(tablewriter.ALIGN_LEFT)
 	table.SetAlignment(tablewriter.ALIGN_LEFT)
 	table.SetHeaderLine(false)
@@ -2860,6 +2881,7 @@ func NewCLI() *cobra.Command {
 				envVars["OLLAMA_NOPRUNE"],
 				envVars["OLLAMA_ORIGINS"],
 				envVars["OLLAMA_SCHED_SPREAD"],
+				envVars["OLLAMA_CLUSTER"],
 				envVars["OLLAMA_FLASH_ATTENTION"],
 				envVars["OLLAMA_KV_CACHE_TYPE"],
 				envVars["OLLAMA_LLM_LIBRARY"],
@@ -2876,6 +2898,7 @@ func NewCLI() *cobra.Command {
 
 	rootCmd.AddCommand(
 		serveCmd,
+		newClusterCmd(),
 		createCmd,
 		showCmd,
 		runCmd,

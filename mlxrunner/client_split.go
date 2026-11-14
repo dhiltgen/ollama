@@ -148,6 +148,7 @@ func (c *Client) loadSplit(gpus []ml.DeviceInfo, kind splitKind) error {
 			modelName:         c.modelName,
 			softContextLength: c.softContextLength,
 			done:              make(chan struct{}),
+			stopping:          make(chan struct{}),
 			client:            c.client,
 			rank:              newRank(i),
 		})

@@ -130,6 +130,37 @@ func TestSplitStopsWhenARankExits(t *testing.T) {
 	}
 }
 
+// A peer's hold on its rank ends when the rank starts stopping, not when its
+// killed process is reaped, which takes seconds for a CUDA process.
+func TestStoppingClosesBeforeTheProcessIsReaped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sleep")
+	}
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{done: make(chan struct{}), stopping: make(chan struct{}), cmd: cmd}
+	closed := make(chan struct{})
+	go func() {
+		c.Close()
+		close(closed)
+	}()
+	select {
+	case <-c.Stopping():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stopping did not close when Close began")
+	}
+	select {
+	case <-closed:
+		t.Fatal("Close returned before the process was reaped")
+	default:
+	}
+	_ = cmd.Wait()
+	close(c.done)
+	<-closed
+}
+
 // Close stops a split's leader first, which ends the other ranks' round
 // stream, so every rank exits on its own outside any collective instead of
 // being killed inside one.

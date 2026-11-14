@@ -35,7 +35,7 @@ func TestRoundsStreamInOrder(t *testing.T) {
 	}
 	leaderCh := make(chan served, 1)
 	go func() {
-		link, err := serveRounds(ln, 2)
+		link, err := serveRounds(ln, 2, func(int) {})
 		leaderCh <- served{link, err}
 	}()
 	var followers []*httpRounds
@@ -91,11 +91,44 @@ func TestRoundsStreamInOrder(t *testing.T) {
 	}
 }
 
+// A follower that drops its round stream has left the split, which would
+// leave the leader waiting in its next collective.
+func TestLeaderHearsOfALostFollower(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost := make(chan int, 1)
+	leaderCh := make(chan *httpRounds, 1)
+	go func() {
+		link, err := serveRounds(ln, 1, func(rank int) { lost <- rank })
+		if err != nil {
+			t.Error(err)
+		}
+		leaderCh <- link
+	}()
+	f, err := followRounds(ln.Addr().String(), 0, (&Runner{}).prepareRound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader := <-leaderCh
+	defer leader.close()
+	f.close()
+	select {
+	case rank := <-lost:
+		if rank != 0 {
+			t.Errorf("lost rank %d, want 0", rank)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the leader never heard its follower leave")
+	}
+}
+
 func TestFollowerLosesALeaderThatVanishes(t *testing.T) {
 	ln := listenRounds(t)
 	leaderCh := make(chan *httpRounds, 1)
 	go func() {
-		link, _ := serveRounds(ln, 1)
+		link, _ := serveRounds(ln, 1, func(int) {})
 		leaderCh <- link
 	}()
 	f, err := followRounds(ln.Addr().String(), 0, (&Runner{}).prepareRound)
@@ -120,7 +153,7 @@ func TestFollowerLosesALeaderThatVanishes(t *testing.T) {
 func TestLeaderGivesUpOnRanksThatNeverConnect(t *testing.T) {
 	ln := listenRounds(t)
 	t.Setenv("OLLAMA_LOAD_TIMEOUT", "50ms")
-	link, err := serveRounds(ln, 1)
+	link, err := serveRounds(ln, 1, func(int) {})
 	if link != nil || err == nil || !strings.Contains(err.Error(), "0 of 1 split ranks connected") {
 		t.Fatalf("got %v, %v; want an error counting the ranks that connected", link, err)
 	}
