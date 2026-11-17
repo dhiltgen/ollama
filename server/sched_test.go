@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
+	"github.com/ollama/ollama/mlxrunner"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -2337,6 +2339,10 @@ type mockLlm struct {
 	// loadErr, if non-nil, is returned from Load() to simulate a post-spawn
 	// load failure (e.g. llama-server crashing due to under-predicted VRAM).
 	loadErr error
+
+	// mlx makes Load answer like the MLX client: no device IDs, and a first
+	// load that does not fit is refused with ErrDoesNotFit.
+	mlx bool
 }
 
 func (s *mockLlm) ModelPath() string {
@@ -2346,6 +2352,17 @@ func (s *mockLlm) ModelPath() string {
 func (s *mockLlm) Load(ctx context.Context, sytemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
 	if s.loadErr != nil {
 		return nil, s.loadErr
+	}
+	if s.mlx {
+		for _, g := range gpus {
+			if g.FreeMemory >= s.vramSize {
+				return nil, nil
+			}
+		}
+		if requireFull {
+			return nil, llm.ErrLoadRequiredFull
+		}
+		return nil, fmt.Errorf("model requires %s: %w", format.HumanBytes2(s.vramSize), mlxrunner.ErrDoesNotFit)
 	}
 	if requireFull {
 		if len(gpus) == 0 {

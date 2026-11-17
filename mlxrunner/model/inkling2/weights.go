@@ -13,28 +13,43 @@ const textPrefix = "model.llm."
 func (m *targetModel) LoadWeights(tensors map[string]*mlx.Array) error {
 	reader := weightReader{tensors: tensors}
 	c := m.config
-	embedding := reader.tensor(textPrefix+"embed.weight", c.VocabSize, c.HiddenSize)
-	output := reader.tensor(textPrefix+"unembed.weight", c.VocabSize, c.HiddenSize)
+	// The norms and the residual queries load everywhere: every rank normalizes
+	// its own forward's input and output, placeholder or not. The embedding
+	// loads where a split embeds — the first rank, and the last for a draft
+	// that embeds its anchor — and the head where the split samples.
 	m.EmbedNorm = reader.float32(textPrefix+"embed_norm.weight", c.HiddenSize)
 	m.OutputNorm = reader.float32(textPrefix+"norm.weight", c.HiddenSize)
 	m.OutputQuery = reader.tensor(textPrefix+"attn_res.output_query", c.HiddenSize)
 	if reader.err != nil {
 		return reader.err
 	}
-	m.Embed = nn.NewEmbedding(embedding)
-	output = output.Slice(mlx.Slice(0, c.UnpaddedVocab), mlx.Slice())
-	if m.fp32Output {
-		// Short products read the BF16 head and accumulate in FP32.
-		if mlx.MetalIsAvailable() {
-			m.ShortOutput = nn.NewLinear(output, nil)
+	if m.Split.Embeds() {
+		embedding := reader.tensor(textPrefix+"embed.weight", c.VocabSize, c.HiddenSize)
+		if reader.err != nil {
+			return reader.err
 		}
-		output = output.AsType(mlx.DTypeFloat32)
+		m.Embed = nn.NewEmbedding(embedding)
 	}
-	m.Output = nn.NewLinear(output, nil)
-	// The two-stage head scores through a 4-bit copy of the short head, made
-	// here where the device can run it, so nothing quantizes at request time.
-	if m.ShortOutput != nil && mlx.MetalIsAvailable() && headPlan(1, mlx.KernelArchitecture()) != "" {
-		m.Head4 = newDraftProjection(draftVocabularyBits, m.ShortOutput.Weight)
+	m.Split.LearnInput(m.Embed)
+	if m.Split.HoldsHead() {
+		output := reader.tensor(textPrefix+"unembed.weight", c.VocabSize, c.HiddenSize)
+		if reader.err != nil {
+			return reader.err
+		}
+		output = output.Slice(mlx.Slice(0, c.UnpaddedVocab), mlx.Slice())
+		if m.fp32Output {
+			// Short products read the BF16 head and accumulate in FP32.
+			if mlx.MetalIsAvailable() {
+				m.ShortOutput = nn.NewLinear(output, nil)
+			}
+			output = output.AsType(mlx.DTypeFloat32)
+		}
+		m.Output = nn.NewLinear(output, nil)
+		// The two-stage head scores through a 4-bit copy of the short head, made
+		// here where the device can run it, so nothing quantizes at request time.
+		if m.ShortOutput != nil && mlx.MetalIsAvailable() && headPlan(1, mlx.KernelArchitecture()) != "" {
+			m.Head4 = newDraftProjection(draftVocabularyBits, m.ShortOutput.Weight)
+		}
 	}
 
 	var queries, kvQueries *mlx.Array
@@ -47,13 +62,19 @@ func (m *targetModel) LoadWeights(tensors map[string]*mlx.Array) error {
 		}
 	}
 	m.Layers = make([]decoderLayer, c.NumLayers)
+	owns := make([]bool, c.NumLayers)
+	for i, visit := range m.plan {
+		owns[visit.layer] = owns[visit.layer] || m.Split.Owns(i)
+	}
 	for _, visit := range m.plan {
-		// One set of weights is shared by all visits of a physical layer.
-		if visit.pass == 0 {
+		// One set of weights is shared by all visits of a physical layer; a
+		// split loads the union of the layers its visits run, a looped layer
+		// once however many times it runs.
+		if visit.pass == 0 && owns[visit.layer] {
 			m.Layers[visit.layer] = reader.layer(c, visit.layer, visit.local, queries, kvQueries)
 		}
 	}
-	if m.Vision != nil && reader.err == nil {
+	if m.Vision != nil && reader.err == nil && m.Split.Encodes() {
 		reader.vision(m.Vision, c.HiddenSize)
 	}
 	return reader.err

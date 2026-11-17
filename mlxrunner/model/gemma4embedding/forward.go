@@ -57,6 +57,10 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 	slidingMask, fullMask := m.buildMasks(b)
 
 	for i, layer := range m.Layers {
+		h = m.Split.Handoff(i, h)
+		if !m.Split.Owns(i) {
+			continue
+		}
 		var pleInput *mlx.Array
 		if perLayerInputs != nil {
 			pleInput = sliceLayerDim(perLayerInputs, int32(i), B, L, m.Cfg.HiddenSizePerLayer)
@@ -69,6 +73,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 
 		h = layer.Forward(h, b, positions, B, L, m.Cfg, pleInput, mask)
 	}
+	h = m.Split.Handoff(len(m.Layers), h)
 
 	out := mlx.RMSNormFn(h, m.NormScaled, m.Cfg.RMSNormEps)
 	out = m.EmbeddingProjection.Forward(out)

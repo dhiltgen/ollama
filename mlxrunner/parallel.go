@@ -40,7 +40,8 @@ func (r *Runner) configureParallelism() {
 	r.parallel = 1
 	// Automatic capacity is qualified on Metal. Other backends retain the
 	// existing serial default until their device budgets are qualified too.
-	if !mlx.MetalIsAvailable() || r.fullContextBytes <= 0 {
+	// A split's ranks would each choose from their own memory.
+	if !mlx.MetalIsAvailable() || r.fullContextBytes <= 0 || r.distributed != nil {
 		return
 	}
 	limit, err := mlx.MaxRecommendedWorkingSetSize()

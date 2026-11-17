@@ -277,8 +277,9 @@ func (r *scoreTestRunner) run(f func() error) error {
 			return err
 		case req := <-r.Requests:
 			s.admitEvaluation(req.(*evaluationRequest), s.selectSlot(req))
+			// Rounds notice a caller who left, as the scheduler loop does.
 			for r.evaluation != nil {
-				s.stepEvaluation(&r.batchSlot)
+				s.step()
 			}
 		}
 	}
@@ -306,6 +307,10 @@ func (r *scoreTestRunner) scoreHiddenRow(ctx context.Context, input *model.Prepa
 		})
 		return err
 	})
+	if err != nil {
+		// As the real callers do: a caller who left keeps nothing.
+		return nil, cached, err
+	}
 	return hidden, cached, err
 }
 

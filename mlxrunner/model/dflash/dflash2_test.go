@@ -216,7 +216,9 @@ func TestSelectorConditionalProbabilities(t *testing.T) {
 			sampler := sample.New(16)
 			defer sampler.Free()
 			sampler.Add(0, sample.Options{Temperature: temperature, UseSeed: true, Seed: 42}, nil)
-			tokens, ids, probs := m.Select(mlx.FromValues([]float32{1, 1, 1}, 1, 3, 1), mlx.FromValues([]float32{0, 4, 3, 0, 4, 3, 0, 4, 3}, 1, 3, 3), mlx.FromValues([]int32{0}, 1), func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+			hidden := mlx.FromValues([]float32{1, 1, 1}, 1, 3, 1)
+			candidates, unary := (*model.Split)(nil).TopK(mlx.FromValues([]float32{0, 4, 3, 0, 4, 3, 0, 4, 3}, 1, 3, 3), 2)
+			tokens, ids, probs := m.Select(hidden, candidates, unary, mlx.FromValues([]int32{0}, 1), func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
 				tokens, d := sampler.SampleCandidates(0, ids, scores)
 				return tokens, d.Probs
 			})
@@ -308,7 +310,10 @@ func TestSelectorTop32Probabilities(t *testing.T) {
 		sampler := sample.New(16)
 		defer sampler.Free()
 		sampler.Add(0, sample.Options{Temperature: 1, UseSeed: true, Seed: 42}, nil)
-		tokens, ids, probs := m.Select(mlx.FromValues([]float32{1, 1, 1}, 1, length, 1).AsType(mlx.DTypeBFloat16), mlx.FromValues(logits, 1, length, vocab).AsType(mlx.DTypeBFloat16), mlx.FromValues([]int32{0}, 1), func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+		rowLogits := mlx.FromValues(logits, 1, length, vocab).AsType(mlx.DTypeBFloat16)
+		candidates := mlx.TopKIndices(rowLogits, k)
+		unary := rowLogits.TakeAlongAxis(candidates, -1)
+		tokens, ids, probs := m.Select(mlx.FromValues([]float32{1, 1, 1}, 1, length, 1).AsType(mlx.DTypeBFloat16), candidates, unary, mlx.FromValues([]int32{0}, 1), func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
 			tokens, distribution := sampler.SampleCandidates(0, ids, scores)
 			return tokens, distribution.Probs
 		})
@@ -663,7 +668,8 @@ func TestSelectorSoftcapPlacement(t *testing.T) {
 			sampler := sample.New(16)
 			defer sampler.Free()
 			sampler.Add(0, sample.Options{Temperature: 1, UseSeed: true, Seed: 7}, nil)
-			tokens, ids, probs := m.Select(mlx.FromValues([]float32{1, 1, 1}, 1, 3, 1), mlx.FromValues([]float32{0, 4, 3, 0, 4, 3, 0, 4, 3}, 1, 3, 3), mlx.FromValues([]int32{0}, 1), func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+			candidates, unary := (*model.Split)(nil).TopK(mlx.FromValues([]float32{0, 4, 3, 0, 4, 3, 0, 4, 3}, 1, 3, 3), 2)
+			tokens, ids, probs := m.Select(mlx.FromValues([]float32{1, 1, 1}, 1, 3, 1), candidates, unary, mlx.FromValues([]int32{0}, 1), func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
 				tokens, d := sampler.SampleCandidates(0, ids, scores)
 				return tokens, d.Probs
 			})

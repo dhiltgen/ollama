@@ -310,7 +310,7 @@ func TestDraftQuantizedHeadTracksBF16(t *testing.T) {
 				rows := h.Slice(mlx.Slice(), mlx.Slice(1, 8), mlx.Slice())
 				logits := d.Unembed(rows)
 				i := 0
-				d.Select(rows.Slice(mlx.Slice(), mlx.Slice(0, 3), mlx.Slice()), logits.Slice(mlx.Slice(), mlx.Slice(0, 3), mlx.Slice()), mlx.FromValues([]int32{17}, 1),
+				d.Select(rows.Slice(mlx.Slice(), mlx.Slice(0, 3), mlx.Slice()), nil, logits.Slice(mlx.Slice(), mlx.Slice(0, 3), mlx.Slice()), mlx.FromValues([]int32{17}, 1),
 					func(ids, s *mlx.Array) (*mlx.Array, *mlx.Array) {
 						// Feed both heads the same proposals so their scores stay comparable.
 						if i == 0 {

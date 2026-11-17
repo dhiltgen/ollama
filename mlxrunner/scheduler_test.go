@@ -509,7 +509,7 @@ func TestBatchSchedulerDraftHandoffs(t *testing.T) {
 func TestBatchSchedulerCancelledAdmission(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	s := &batchScheduler{slots: make([]*batchSlot, 2)}
+	s := &batchScheduler{r: &Runner{}, slots: make([]*batchSlot, 2)}
 	responses := make(chan CompletionResponse, 1)
 	s.admit(request{Ctx: ctx, Responses: responses})
 	if _, open := <-responses; open || s.slots[0] != nil || s.slots[1] != nil {

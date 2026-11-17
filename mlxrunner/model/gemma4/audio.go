@@ -331,7 +331,8 @@ func (m *Model) loadUnifiedAudioWeights(tensors map[string]*mlx.Array, linears m
 }
 
 func (m *Model) audioLoaded() bool {
-	return m.EmbedAudio != nil
+	// A split rank that does not embed lays audio out without the tower.
+	return m.EmbedAudio != nil || (m.Audio != nil && !m.Split.Encodes())
 }
 
 func (t *AudioTower) clip(x *mlx.Array) *mlx.Array {

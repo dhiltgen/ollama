@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -81,20 +82,35 @@ type SelfDraft interface {
 	SelfDraft() DraftModel
 }
 
+// SharedHead is a tensor-split model whose ranks each hold a vocabulary share
+// of the output head. UnembedShared projects this rank's share and gathers
+// every rank's, so every rank calls it in step; RawLogitsShare is this rank's
+// share alone, undecorated, for a draft that needs only the top candidates.
+type SharedHead interface {
+	HeadShared() bool
+	UnembedShared(hidden *mlx.Array) *mlx.Array
+	RawLogitsShare(hidden *mlx.Array) *mlx.Array
+}
+
 // BlockSelector is a BlockDraft with a learned selector that chooses each
 // proposal conditional on its predecessor. The runner owns sampling policy
 // and RNG; the model owns candidate scores.
 type BlockSelector interface {
 	BlockDraft
 
-	// Select proposes a block from the draft's hidden rows [B,L,H], their
-	// logits [B,L,V] and the anchor token [B] preceding the block. choose
-	// samples one of each row's unique candidate IDs, taking IDs and scores
-	// [N,K] and returning tokens [N] and probabilities [N,K]. Select returns
-	// tokens [B,L] and each position's candidate IDs and probabilities [B,L,K],
-	// which verification uses to correct the proposal. For probabilities in
-	// full vocabulary order [B,L,V], Select may return nil IDs.
-	Select(hidden, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array)
+	// Candidates returns each of the draft's hidden rows' [B,L,H] top
+	// candidate IDs and their logits [B,L,K], or nil IDs and the full
+	// vocabulary's logits [B,L,V]. On a tensor split every rank calls it alike.
+	Candidates(hidden *mlx.Array) (ids, logits *mlx.Array)
+
+	// Select proposes a block from the hidden rows, their Candidates and the
+	// anchor token [B] preceding the block. choose samples one of each row's
+	// unique candidate IDs, taking IDs and scores [N,K] and returning tokens
+	// [N] and probabilities [N,K]. Select returns tokens [B,L] and each
+	// position's candidate IDs and probabilities [B,L,K], which verification
+	// uses to correct the proposal. For probabilities in full vocabulary order
+	// [B,L,V], Select may return nil IDs.
+	Select(hidden, ids, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, outIDs, probs *mlx.Array)
 }
 
 var (
@@ -175,6 +191,10 @@ func New(root *Root) (Model, error) {
 
 	return fn(root)
 }
+
+// ErrDraftUnsupported is a draft's refusal to run with its target as loaded;
+// the target then runs without it.
+var ErrDraftUnsupported = errors.New("draft unsupported with this target")
 
 // NewDraft constructs the draft model described by the manifest config, if any.
 func NewDraft(root *Root, target Model) (DraftModel, error) {

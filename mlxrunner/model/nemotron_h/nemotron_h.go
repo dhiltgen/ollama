@@ -13,15 +13,16 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/model/placement"
 	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
 func init() {
-	model.Register("NemotronH_Nano_VL_V2", newModel)
-	model.Register("NemotronH_Nano_Omni_Reasoning_V3", newModel)
-	model.Register("NemotronH_Omni_Reasoning_V3", newModel)
-	model.Register("NemotronHForCausalLM", newModel)
+	for arch, placesIO := range map[string]bool{"NemotronH_Nano_VL_V2": false, "NemotronH_Nano_Omni_Reasoning_V3": false, "NemotronH_Omni_Reasoning_V3": false, "NemotronHForCausalLM": true} {
+		model.Register(arch, newModel)
+		placement.RegisterLayerSplit(arch, placesIO)
+	}
 }
 
 var (
@@ -83,6 +84,8 @@ type Config struct {
 }
 
 type Model struct {
+	model.Splittable
+
 	EmbedTokens nn.EmbeddingLayer
 	Layers      []*Layer
 	Norm        *nn.RMSNorm
@@ -385,7 +388,8 @@ func resolveTensorPathLayout(tensors map[string]*mlx.Array) tensorPathLayout {
 		{containerPrefix: "language_model.", backbonePrefix: "model.backbone."},
 		{containerPrefix: "", backbonePrefix: "model.backbone."},
 	} {
-		if tensors[layout.path("embeddings.weight")] != nil {
+		// A split rank may hold no embedding; every rank holds the final norm.
+		if tensors[layout.path("embeddings.weight")] != nil || tensors[layout.path("norm_f.weight")] != nil {
 			return layout
 		}
 	}
@@ -1129,9 +1133,10 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	}
 
 	m.EmbedTokens = model.MakeEmbeddingLayer(tensors, backbonePrefix+"embeddings", cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode, cfg.TensorQuant)
-	if m.EmbedTokens == nil {
+	if m.EmbedTokens == nil && m.Split.Embeds() {
 		return fmt.Errorf("missing embedding weight: %sembeddings.weight", backbonePrefix)
 	}
+	m.Split.LearnInput(m.EmbedTokens)
 
 	normWeight := tensors[backbonePrefix+"norm_f.weight"]
 	if normWeight == nil {
@@ -1139,17 +1144,22 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	}
 	m.Norm = nn.NewRMSNorm(normWeight, cfg.LayerNormEpsilon)
 
-	if cfg.TieWordEmbeddings {
+	if !m.Split.Leads() {
+		// Only a split's leader samples, so only it holds the head.
+	} else if head := linears.Make(layout.containerPrefix + "lm_head"); head != nil && !cfg.TieWordEmbeddings {
+		m.LMHead = head
+	} else if head := linears.Make("lm_head"); head != nil && !cfg.TieWordEmbeddings {
+		m.LMHead = head
+	} else if m.EmbedTokens != nil {
 		m.LMHead = m.EmbedTokens.AsLinear()
-	} else if head := linears.Make(layout.containerPrefix + "lm_head"); head != nil {
-		m.LMHead = head
-	} else if head := linears.Make("lm_head"); head != nil {
-		m.LMHead = head
 	} else {
-		m.LMHead = m.EmbedTokens.AsLinear()
+		return fmt.Errorf("missing lm_head and the embedding a tied head projects through")
 	}
 
 	for i := range cfg.NumHiddenLayers {
+		if !m.Split.Owns(int(i)) {
+			continue
+		}
 		layerPrefix := fmt.Sprintf("%slayers.%d", backbonePrefix, i)
 		layer, err := loadLayer(linears, tensors, cfg, layerPrefix, cfg.LayerTypes[i], useQuantizedExperts)
 		if err != nil {
@@ -1165,7 +1175,8 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 			break
 		}
 	}
-	if cfg.NumNextNPredictLayers > 0 && m.MTP == nil {
+	// Only a split's leader drafts, so only it holds the head.
+	if cfg.NumNextNPredictLayers > 0 && m.MTP == nil && m.Split.Leads() {
 		return fmt.Errorf("config declares MTP but its head tensors are missing")
 	}
 	return nil
@@ -1534,17 +1545,22 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 	dims := tokens.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 
-	h := m.EmbedTokens.Forward(tokens)
+	h := m.Split.Input(m.EmbedTokens, tokens)
 	if len(b.Media) > 0 {
 		h = m.scatterMedia(h, b, 0)
 	}
 	for i, layer := range m.Layers {
+		h = m.Split.Handoff(i, h)
+		if !m.Split.Owns(i) {
+			continue
+		}
 		var c cache.Layer
 		if caches != nil && i < len(caches) {
 			c = caches[i]
 		}
 		h = layer.Forward(h, b, c, B, L, m.Config)
 	}
+	h = m.Split.Handoff(len(m.Layers), h)
 	h = m.Norm.Forward(h, m.LayerNormEpsilon)
 	return h, h
 }

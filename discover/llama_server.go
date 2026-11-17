@@ -140,18 +140,10 @@ func llamaServerDiscoverDevices(ctx context.Context, libDirs []string, extraEnvs
 
 	// Also run --list-devices to get the stdout device list with free memory
 	// (the brief server startup doesn't print that)
-	cmd2 := exec.CommandContext(ctx, llamaServer, "--list-devices", "--offline", "--verbose")
-	cmd2.WaitDelay = llamaServerDiscoveryWaitDelay
-	cmd2.Env = cmd.Env // reuse same environment
-	listOutput, err := cmd2.CombinedOutput()
+	listOutput, err := listLlamaServerDevices(ctx, llamaServer, libDirs, extraEnvs)
 	_, _ = status.Write(listOutput)
 	if err != nil {
-		exit := llm.ExitStatusFromError(err)
-		slog.Debug("llama-server --list-devices failed", "error", err, "exit", exit)
-		if exit.Known() {
-			return nil, status, fmt.Errorf("llama-server --list-devices failed: %s", exit)
-		}
-		return nil, status, fmt.Errorf("llama-server --list-devices failed: %w", err)
+		return nil, status, err
 	}
 
 	nativeDevices, nativeStderr, nativeErr := discoverNativeDevices(ctx, llamaServer, libDirs, extraEnvs)
@@ -162,6 +154,61 @@ func llamaServerDiscoverDevices(ctx context.Context, libDirs []string, extraEnvs
 
 	llamaOutput := string(listOutput) + "\n" + strings.Join(stderrLines, "\n")
 	return parseLlamaServerDevicesWithNative(llamaOutput, nativeStderr, libDirs, nativeDevices), status, nil
+}
+
+// listLlamaServerDevices runs llama-server --list-devices, the one discovery
+// step that reports free memory.
+func listLlamaServerDevices(ctx context.Context, llamaServer string, libDirs []string, extraEnvs map[string]string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, llamaServer, "--list-devices", "--offline", "--verbose")
+	cmd.WaitDelay = llamaServerDiscoveryWaitDelay
+	llm.SetupLlamaServerCommandEnv(cmd, llamaServer, libDirs, extraEnvs)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		exit := llm.ExitStatusFromError(err)
+		slog.Debug("llama-server --list-devices failed", "error", err, "exit", exit)
+		if exit.Known() {
+			return output, fmt.Errorf("llama-server --list-devices failed: %s", exit)
+		}
+		return output, fmt.Errorf("llama-server --list-devices failed: %w", err)
+	}
+	return output, nil
+}
+
+// llamaServerListDevices lists the devices libDirs can use with their current
+// free memory.
+func llamaServerListDevices(ctx context.Context, libDirs []string, extraEnvs map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, error) {
+	status := llm.NewStatusWriter(llamaServerDiscoveryOutput(ctx))
+	llamaServer, err := llm.FindLlamaServer()
+	if err != nil {
+		return nil, status, err
+	}
+	output, err := listLlamaServerDevices(ctx, llamaServer, libDirs, extraEnvs)
+	_, _ = status.Write(output)
+	if err != nil {
+		return nil, status, err
+	}
+	return parseListedDevices(string(output)), status, nil
+}
+
+// parseListedDevices reads the device lines of llama-server --list-devices.
+func parseListedDevices(output string) []ml.DeviceInfo {
+	var listed []ml.DeviceInfo
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	for scanner.Scan() {
+		matches := deviceLineRegex.FindStringSubmatch(scanner.Text())
+		if matches == nil {
+			continue
+		}
+		totalMiB, _ := strconv.ParseUint(matches[3], 10, 64)
+		freeMiB, _ := strconv.ParseUint(matches[4], 10, 64)
+		listed = append(listed, ml.DeviceInfo{
+			Name:        matches[1],
+			Description: matches[2],
+			TotalMemory: totalMiB * 1024 * 1024,
+			FreeMemory:  freeMiB * 1024 * 1024,
+		})
+	}
+	return listed
 }
 
 func llamaServerDiscoveryOutput(ctx context.Context) io.Writer {
@@ -264,26 +311,16 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 
 	// Parse stdout device lines
 	var devices []ml.DeviceInfo
-	deviceIndex := 0
-	scanner = bufio.NewScanner(strings.NewReader(output))
-	for scanner.Scan() {
-		matches := deviceLineRegex.FindStringSubmatch(scanner.Text())
-		if matches == nil {
-			continue
-		}
-
-		name := matches[1]
-		description := matches[2]
-		totalMiB, _ := strconv.ParseUint(matches[3], 10, 64)
-		freeMiB, _ := strconv.ParseUint(matches[4], 10, 64)
+	for deviceIndex, listed := range parseListedDevices(output) {
+		name := listed.Name
+		description := listed.Description
 		library := inferLibrary(name, description)
 
 		// Skip pseudo-devices like BLAS/Accelerate that report zero memory.
 		// These are CPU math libraries, not real GPUs — they shouldn't appear
 		// as inference compute devices or inflate the scheduler's GPU count.
-		if totalMiB == 0 {
+		if listed.TotalMemory == 0 {
 			slog.Debug("skipping pseudo-device with zero memory", "name", name, "description", description)
-			deviceIndex++
 			continue
 		}
 
@@ -295,7 +332,6 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 					slog.Info("skipping CUDA device — compute capability not in compiled architectures",
 						"device", description, "cc", cc.arch, "archs", cudaArchs,
 						"libDirs", libDirs)
-					deviceIndex++
 					continue
 				}
 			} else if !ok {
@@ -312,7 +348,7 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 		}
 
 		nativeDevice, hasNativeDevice := nativeByIndex[library][deviceIndex]
-		totalBytes := totalMiB * 1024 * 1024
+		totalBytes := listed.TotalMemory
 		if hasNativeDevice && !nativeProbeMatchesLlamaServerDevice(library, description, totalBytes, nativeDevice) {
 			hasNativeDevice = false
 		}
@@ -325,7 +361,7 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 			Name:         name,
 			Description:  description,
 			TotalMemory:  totalBytes,
-			FreeMemory:   freeMiB * 1024 * 1024,
+			FreeMemory:   listed.FreeMemory,
 			ComputeMajor: computeMajor,
 			ComputeMinor: computeMinor,
 			LibraryPath:  libDirs,
@@ -361,7 +397,6 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 		}
 
 		devices = append(devices, dev)
-		deviceIndex++
 	}
 
 	return refineLlamaServerDevices(devices, libDirs)

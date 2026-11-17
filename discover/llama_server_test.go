@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/ollama/ollama/logutil"
@@ -579,4 +580,21 @@ ggml_vulkan: 1 = Intel(R) RaptorLake-S Mobile Graphics Controller (Intel Corpora
 			})
 		}
 	})
+}
+
+func TestParseListedDevices(t *testing.T) {
+	got := parseListedDevices(`ggml_cuda_init: found 2 CUDA devices (Total VRAM: 49128 MiB)
+Available devices:
+  CUDA0: NVIDIA GeForce RTX 4090 (24564 MiB, 500 MiB free)
+  CUDA1: NVIDIA GeForce RTX 4090 (24564 MiB, 23592 MiB free)
+  Vulkan0: llvmpipe (0 MiB, 0 MiB free)
+`)
+	want := []ml.DeviceInfo{
+		{Name: "CUDA0", Description: "NVIDIA GeForce RTX 4090", TotalMemory: 24564 << 20, FreeMemory: 500 << 20},
+		{Name: "CUDA1", Description: "NVIDIA GeForce RTX 4090", TotalMemory: 24564 << 20, FreeMemory: 23592 << 20},
+		{Name: "Vulkan0", Description: "llvmpipe"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("listed %+v, want %+v", got, want)
+	}
 }

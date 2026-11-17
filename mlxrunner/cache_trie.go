@@ -301,6 +301,59 @@ func mergeWithChild(node *trieNode, caches []cache.Cache, counter *int64) {
 	child.children = nil
 }
 
+// pathID names n by the keys from the root through its edge, which is the
+// same on every rank of a split, whose tries match; zero for nil.
+func pathID(n *trieNode) uint64 {
+	if n == nil {
+		return 0
+	}
+	var path []*trieNode
+	for p := n; p != nil; p = p.parent {
+		path = append(path, p)
+	}
+	h := uint64(fnvOffset)
+	for _, p := range slices.Backward(path) {
+		h = hashKeys(h, p.tokens)
+	}
+	return max(h, 1)
+}
+
+// nodeByPathID finds the node pathID names, nil for zero or none.
+func nodeByPathID(root *trieNode, id uint64) *trieNode {
+	if root == nil || id == 0 {
+		return nil
+	}
+	var found *trieNode
+	var walk func(*trieNode, uint64) bool
+	walk = func(n *trieNode, h uint64) bool {
+		h = hashKeys(h, n.tokens)
+		if max(h, 1) == id {
+			found = n
+			return false
+		}
+		for _, child := range n.children {
+			if !walk(child, h) {
+				return false
+			}
+		}
+		return true
+	}
+	walk(root, fnvOffset)
+	return found
+}
+
+const fnvOffset, fnvPrime = 14695981039346656037, 1099511628211
+
+// hashKeys folds keys into an FNV-1a hash, a byte at a time.
+func hashKeys(h uint64, keys []trieKey) uint64 {
+	for _, k := range keys {
+		for shift := 0; shift < 64; shift += 8 {
+			h = (h ^ uint64(byte(uint64(k)>>shift))) * fnvPrime
+		}
+	}
+	return h
+}
+
 // walkNodes calls fn for every node in the trie (depth-first).
 // If fn returns false, the walk stops.
 func walkNodes(root *trieNode, fn func(*trieNode) bool) {

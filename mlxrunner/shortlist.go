@@ -15,13 +15,14 @@ type shortListHead interface {
 
 // shortListUnembed is Unembed with the short-list head enabled when every slot
 // in seqIDs samples only from its k largest logits and no grammar masks them.
+// Only a rank holding the whole head uses it.
 func (r *Runner) shortListUnembed(hidden *mlx.Array, constrained bool, seqIDs ...int) *mlx.Array {
-	if m, ok := r.Model.(shortListHead); ok && !constrained && r.Sampler != nil {
+	if m, ok := r.Model.(shortListHead); ok && !constrained && r.Sampler != nil && r.sharedHead == nil && !r.follows() {
 		if k := r.Sampler.ShortListK(seqIDs...); k > 0 {
 			if logits := m.UnembedTopK(hidden, k); logits != nil {
 				return logits
 			}
 		}
 	}
-	return r.Model.Unembed(hidden)
+	return r.unembed(hidden)
 }

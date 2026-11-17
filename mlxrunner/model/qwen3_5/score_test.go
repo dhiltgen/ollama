@@ -1,6 +1,7 @@
 package qwen3_5
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -76,6 +77,27 @@ func TestUnembedQuantizedCandidates(t *testing.T) {
 						t.Fatalf("candidate %d: selected=%g full=%g", i, v, expected[i])
 					}
 				}
+			})
+		})
+	}
+}
+
+// A tensor split's ranks each project the candidates in their vocabulary
+// share; summed, the shares are the whole head's candidate logits.
+func TestCandidateSharesSumToTheWhole(t *testing.T) {
+	for _, size := range []int{2, 4} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("%d ranks", size), func(t *mlxtest.T) {
+			const vocab, hidden = 8, 16
+			weight := mlxtest.Weight(vocab, hidden, 3)
+			bias := mlxtest.Weight(1, vocab, 4).Reshape(vocab)
+			x := mlxtest.Weight(1, hidden, 5).Reshape(1, 1, hidden)
+			ids := mlx.FromValues([]int32{7, 2, 0, 5, 2}, 5)
+			want := (&Model{LMHead: nn.NewLinear(weight, bias)}).UnembedCandidates(x, ids)
+			width := vocab / size
+			mlxtest.CheckShardSums(t, []string{"candidate logits"}, []*mlx.Array{want}, size, func(rank int) []*mlx.Array {
+				rows := mlx.Slice(rank*width, (rank+1)*width)
+				share := nn.NewLinear(weight.Slice(rows, mlx.Slice()), bias.Slice(rows))
+				return []*mlx.Array{candidateShare(share, x, ids, rank*width)}
 			})
 		})
 	}

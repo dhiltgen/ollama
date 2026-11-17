@@ -18,9 +18,11 @@ const snapshotCheckInterval = time.Second
 
 // Keep reclamation local to this runner. Revisit cross-runner pruning after
 // disk paging, with headroom for each model's active KV and workspace;
-// fitting both sets of weights alone need not improve throughput.
+// fitting both sets of weights alone need not improve throughput. A split's
+// ranks keep their fixed allowance instead: each would reclaim by its own
+// memory and clock, and their tries must not part.
 func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) {
-	if !s.hasPrefixCache() || !mlx.MetalIsAvailable() {
+	if !s.hasPrefixCache() || !mlx.MetalIsAvailable() || s.r.distributed != nil {
 		return
 	}
 	if s.snapshotTimer == nil {

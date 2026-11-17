@@ -192,7 +192,9 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 	return candidates
 }
 
-// selectBlock samples the proposal from a draft forward's block rows.
+// selectBlock samples the proposal from a draft forward's block rows. When
+// every rank drafts in step, the leader samples and its tokens reach every rank
+// in a sum.
 func (d *dflashDraftSession) selectBlock(hidden, current *mlx.Array, n int) *draftCandidates {
 	spec := d.drafter.spec
 	r := spec.r
@@ -201,13 +203,23 @@ func (d *dflashDraftSession) selectBlock(hidden, current *mlx.Array, n int) *dra
 	// An adaptive selector consumes only the first n rows, so only they are
 	// projected onto the vocabulary.
 	hidden = hidden.Slice(mlx.Slice(), mlx.Slice(1, n+1), mlx.Slice())
-	logits := spec.draft.Unembed(hidden)
-	if selector, ok := spec.draft.(model.BlockSelector); ok {
+	selector, selects := spec.draft.(model.BlockSelector)
+	var ids, logits *mlx.Array
+	if selects {
+		ids, logits = selector.Candidates(hidden)
+	} else {
+		logits = spec.draft.Unembed(hidden)
+	}
+	if spec.lockstep && r.follows() {
+		return &draftCandidates{tokens: shareTokens(r.distributed, nil, logits, 1, n)}
+	}
+	var candidates *draftCandidates
+	if selects {
 		// A greedy proposal is a point mass, so the chosen path carries the
 		// drafter's softmax for the confidence cut instead, and the point
 		// mass is rebuilt from the chosen tokens for verification.
 		greedy := r.Sampler.Greedy(spec.slotID)
-		tokens, ids, probs := selector.Select(hidden, logits, current, func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+		tokens, ids, probs := selector.Select(hidden, ids, logits, current, func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
 			tokens, dist := r.Sampler.SampleCandidates(spec.slotID, ids, scores)
 			if greedy && ids != nil {
 				return tokens, mlx.SoftmaxAxis(scores.AsType(mlx.DTypeFloat32), -1, true)
@@ -224,14 +236,15 @@ func (d *dflashDraftSession) selectBlock(hidden, current *mlx.Array, n int) *dra
 			ids = ids.Squeeze(0)
 		}
 		c.dist = sample.Distribution{IDs: ids, Probs: probs.Squeeze(0)}
-		return c
+		candidates = c
+	} else {
+		// Independent DFlash rows see the committed history, without the other
+		// rows of the block contributing to penalties.
+		dist := r.Sampler.Distribution(spec.slotID, logits, nil)
+		candidates = &draftCandidates{tokens: r.Sampler.SampleDistribution(spec.slotID, dist).ExpandDims(0), dist: dist}
 	}
-	// Independent DFlash rows see the committed history, without the other
-	// rows of the block contributing to penalties.
-	dist := r.Sampler.Distribution(spec.slotID, logits, nil)
-	tokens := r.Sampler.SampleDistribution(spec.slotID, dist)
-	return &draftCandidates{
-		tokens: tokens.ExpandDims(0),
-		dist:   dist,
+	if spec.lockstep {
+		candidates.tokens = shareTokens(r.distributed, candidates.tokens.AsType(mlx.DTypeInt32), nil)
 	}
+	return candidates
 }

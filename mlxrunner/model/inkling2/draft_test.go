@@ -118,7 +118,7 @@ func TestDraftRoundsCorrectedScoresToBF16(t *testing.T) {
 			anchor := mlx.FromValues([]int32{0}, 1)
 			// Both values round to 2 in the publisher head. A float32 sum
 			// keeps the small bias and incorrectly breaks the tie.
-			tokens, ids, scores := d.Select(hidden, base, anchor, func(candidates, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+			tokens, ids, scores := d.Select(hidden, nil, base, anchor, func(candidates, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
 				if got := candidates.Ints(); !slices.Equal(got, []int32{0, 1}) {
 					t.Fatalf("candidate order = %v, want [0 1]", got)
 				}
@@ -151,7 +151,7 @@ func TestDraftRestrictsProposalCandidates(t *testing.T) {
 			}
 			// ln 0.1 = -2.30: token 1 sits 1 below the best and stays, token 2 sits 3 below and drops.
 			base := mlx.FromValues([]float32{2, 1, -1}, 1, 1, 3).AsType(bf16)
-			_, _, scores := d.Select(mlx.Zeros(bf16, 1, 1, 2), base, mlx.FromValues([]int32{0}, 1), func(_, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+			_, _, scores := d.Select(mlx.Zeros(bf16, 1, 1, 2), nil, base, mlx.FromValues([]int32{0}, 1), func(_, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
 				return scores.Argmax(-1, false).AsType(mlx.DTypeInt32), scores.AsType(mlx.DTypeFloat32)
 			})
 			got := scores.Floats()

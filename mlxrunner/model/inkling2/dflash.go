@@ -14,8 +14,12 @@ func (m *targetModel) TokenEmbeddings(ids *mlx.Array) *mlx.Array {
 	return m.embedTokens(ids)
 }
 
-// RawLogits projects onto the unpadded vocabulary without the final softcap.
+// RawLogits projects onto the unpadded vocabulary without the final softcap,
+// or returns nil on a split rank that holds no head.
 func (m *targetModel) RawLogits(hidden *mlx.Array) *mlx.Array {
+	if m.Output == nil {
+		return nil
+	}
 	if logits := m.draftHead2(hidden); logits != nil {
 		return logits
 	}

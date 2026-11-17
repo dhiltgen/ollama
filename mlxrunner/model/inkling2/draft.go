@@ -129,6 +129,9 @@ func newDraft(root *model.Root, target model.Model) (model.DraftModel, error) {
 	if prefix == "" {
 		prefix = "draft."
 	}
+	// Only the leader of a split loads the draft's weights, but every rank
+	// must collect the same taps, so the target learns them here.
+	m.draftTaps = slices.Clone(cfg.Taps)
 	return &draft{config: cfg, target: m, prefix: prefix}, nil
 }
 
@@ -216,7 +219,6 @@ func (d *draft) loadWeights(tensors map[string]*mlx.Array, bits, vocabularyBits 
 		}
 	}
 	d.correct = compiledCorrection(d.target.config.LogitCap, draftProposalMinP)
-	d.target.draftTaps = slices.Clone(c.Taps)
 	return nil
 }
 
@@ -438,7 +440,12 @@ func (d *draft) Unembed(h *mlx.Array) *mlx.Array {
 	return hidden.AsType(mlx.DTypeFloat32).Matmul(d.target.Output.Weight.AsType(mlx.DTypeFloat32).Transpose(1, 0)).AsType(mlx.DTypeBFloat16)
 }
 
-func (d *draft) Select(h, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array) {
+// Candidates implements model.BlockSelector: the whole vocabulary.
+func (d *draft) Candidates(h *mlx.Array) (ids, logits *mlx.Array) {
+	return nil, d.Unembed(h)
+}
+
+func (d *draft) Select(h, _, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array) {
 	c := d.config
 	b, length, vocab := logits.Dim(0), logits.Dim(1), logits.Dim(2)
 	candidates := mlx.BroadcastTo(mlx.Arange(0, float64(vocab), 1, mlx.DTypeInt32), int32(b), int32(vocab))

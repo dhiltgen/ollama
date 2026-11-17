@@ -10,15 +10,18 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/model/placement"
 	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
 func init() {
 	model.Register("Inkling2LoopForConditionalGeneration", newModel)
+	placement.RegisterVisitSplit("Inkling2LoopForConditionalGeneration", true, visitPlan, numVisitCaches)
 }
 
 type targetModel struct {
+	model.Splittable
 	config         textConfig
 	plan           []layerVisit
 	tok            *tokenizer.Tokenizer
@@ -160,7 +163,101 @@ func (m *targetModel) NewCaches() []cache.Cache {
 }
 
 func (m *targetModel) embedTokens(ids *mlx.Array) *mlx.Array {
-	return modelRMS(m.Embed.Forward(ids), m.EmbedNorm, m.config.NormEps)
+	return modelRMS(m.Split.Input(m.Embed, ids), m.EmbedNorm, m.config.NormEps)
+}
+
+// visitPlan is the decoder's walk from the manifest alone: the physical layer
+// each visit runs, which placement splits into runs of visits.
+func visitPlan(config []byte) ([]int, error) {
+	var cfg struct {
+		Text textConfig `json:"text_config"`
+	}
+	if err := json.Unmarshal(config, &cfg); err != nil {
+		return nil, fmt.Errorf("parse Inkling2 config: %w", err)
+	}
+	if err := cfg.Text.validate(); err != nil {
+		return nil, err
+	}
+	plan, err := cfg.Text.executionPlan()
+	if err != nil {
+		return nil, err
+	}
+	visits := make([]int, len(plan))
+	for i, visit := range plan {
+		visits[i] = visit.layer
+	}
+	return visits, nil
+}
+
+// splitHandoff is the decoder state a rank passes into one visit of a split:
+// the residual stream entering it, the loop context the pass's later visits
+// read, and the stream a later pass start resets to.
+type splitHandoff struct {
+	streams  int
+	previous int
+	prelude  int
+}
+
+func (h splitHandoff) total() int { return h.streams + h.previous + h.prelude }
+
+// splitHandoffAt counts the arrays that cross into visit i. Every rank
+// computes the same counts from the plan alone, so a rank that owns no visit
+// still contributes zeros of the right shape: previous is dead where a pass
+// start recomputes it or a visit leaves the pass, and prelude once the last
+// pass start has run.
+func (m *targetModel) splitHandoffAt(i int) splitHandoff {
+	loop := m.config.Loop
+	blocks, preludeBlocks := 0, 0
+	previous, havePrelude := 0, false
+	for v := range i {
+		visit := m.plan[v]
+		if loop != nil && visit.layer == loop.Start {
+			if visit.pass == 0 {
+				preludeBlocks, havePrelude, previous = blocks, true, 0
+			} else {
+				previous = blocks - preludeBlocks
+				blocks = preludeBlocks
+			}
+		}
+		if visit.layer%m.config.ResidualBlockSize == 0 {
+			blocks++
+		}
+	}
+	out := splitHandoff{streams: blocks + 1}
+	if i > 0 && m.plan[i].pass == m.plan[i-1].pass && m.plan[i].pass > 0 {
+		out.previous = previous
+	}
+	if havePrelude {
+		for _, visit := range m.plan[i:] {
+			if loop != nil && visit.layer == loop.Start && visit.pass > 0 {
+				out.prelude = preludeBlocks + 1
+				break
+			}
+		}
+	}
+	return out
+}
+
+// handoff moves the decoder state into visit i on a split: the sender's
+// streams cross one sum and every rank continues from what it returns. The
+// loop context rides along with the stream.
+func (m *targetModel) handoff(i int, state, prelude residualStream, previous []*mlx.Array) (residualStream, residualStream, []*mlx.Array) {
+	layout := m.splitHandoffAt(i)
+	streams := make([]*mlx.Array, 0, layout.total())
+	streams = append(streams, state.blocks...)
+	streams = append(streams, state.partial)
+	streams = append(streams, previous...)
+	if layout.prelude != 0 {
+		streams = append(streams, prelude.blocks...)
+		streams = append(streams, prelude.partial)
+	}
+	got := m.Split.HandoffStream(i, streams, layout.total())
+	state = residualStream{blocks: got[:layout.streams-1], partial: got[layout.streams-1]}
+	previous = got[layout.streams : layout.streams+layout.previous]
+	if layout.prelude != 0 {
+		prelude = residualStream{blocks: got[layout.streams+layout.previous : layout.total()-1], partial: got[layout.total()-1]}
+	}
+	return state, prelude, previous
 }
 
 // submitsEarly reports whether a target or draft forward submits work before
@@ -184,6 +281,15 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 	var previous []*mlx.Array
 	features := make([]*mlx.Array, 0, len(m.draftTaps))
 	for i, visit := range m.plan {
+		if m.Split.Boundary(i) {
+			state, prelude, previous = m.handoff(i, state, prelude, previous)
+		}
+		if !m.Split.Owns(i) {
+			// The loop's bookkeeping reads the visit's arriving state, so it
+			// runs on the rank that owns the visit; the others receive the
+			// context it captures at the next boundary.
+			continue
+		}
 		if loop := m.config.Loop; loop != nil && visit.layer == loop.Start {
 			if visit.pass == 0 {
 				prelude = state
@@ -193,7 +299,7 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 				state = prelude
 			}
 		}
-		if len(features) < len(m.draftTaps) && i == m.draftTaps[len(features)] {
+		if slices.Contains(m.draftTaps, i) {
 			features = append(features, state.partial)
 		}
 		var layerCaches [numVisitCaches]cache.Layer
@@ -211,11 +317,19 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 		}
 	}
 	hidden = modelRMS(state.mix(m.OutputQuery, m.config.NormalizeResidualValues), m.OutputNorm, m.config.NormEps)
-	if len(features) != 0 {
-		features = append(features, hidden)
-		return hidden, mlx.Concatenate(features, -1)
+	if len(m.draftTaps) == 0 {
+		return hidden, hidden
 	}
-	return hidden, hidden
+	// The draft conditions on the tapped visits' partials and, last, the
+	// decoder output. On a split the taps cross in Taps' one sum, which every
+	// rank joins even when it owns none of them; the output is the leader's.
+	taps := m.draftTaps[:len(m.draftTaps)-1]
+	hidden, aux := m.Split.Taps(hidden, taps, features)
+	if aux == hidden {
+		// The only tap is the decoder output itself.
+		return hidden, hidden
+	}
+	return hidden, mlx.Concatenate([]*mlx.Array{aux, hidden}, -1)
 }
 
 // shortVocabularyProjection returns FP32 logits for up to eight positions per

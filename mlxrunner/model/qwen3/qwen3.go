@@ -10,12 +10,14 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/model/placement"
 	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
 func init() {
 	model.Register("Qwen3ForCausalLM", newModel)
+	placement.RegisterLayerSplit("Qwen3ForCausalLM", false)
 }
 
 // Config holds Qwen3 model configuration.
@@ -49,6 +51,8 @@ type Config struct {
 
 // Model is the Qwen3 text-only model.
 type Model struct {
+	model.Splittable
+
 	EmbedTokens nn.EmbeddingLayer
 	Layers      []*Layer
 	Norm        *nn.RMSNorm
@@ -199,6 +203,9 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	}
 
 	for i := range m.NumHiddenLayers {
+		if !m.Split.Owns(int(i)) {
+			continue
+		}
 		layerPrefix := fmt.Sprintf("%smodel.layers.%d", prefix, i)
 
 		layer := &Layer{
@@ -258,12 +265,17 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 
 	h := m.EmbedTokens.Forward(b.InputIDs)
 	for i, layer := range m.Layers {
+		h = m.Split.Handoff(i, h)
+		if !m.Split.Owns(i) {
+			continue
+		}
 		var c cache.Layer
 		if caches != nil && i < len(caches) {
 			c = caches[i]
 		}
 		h = layer.Forward(h, b, c, positions, B, L, m.Config)
 	}
+	h = m.Split.Handoff(len(m.Layers), h)
 
 	out := m.Norm.Forward(h, m.RMSNormEps)
 	return out, out

@@ -453,3 +453,34 @@ func TestRemoveNode(t *testing.T) {
 		removeNode(parent, nil)
 	})
 }
+
+// A split's leader names a node by its path id and every rank finds its own
+// copy by it, so an id must name the same node in tries built alike.
+func TestPathIDNamesOneNode(t *testing.T) {
+	forked := func() []*trieNode {
+		root := &trieNode{}
+		shared := &trieNode{tokens: []trieKey{1, 2}, parent: root}
+		left := &trieNode{tokens: []trieKey{3, 4}, parent: shared}
+		right := &trieNode{tokens: []trieKey{5}, parent: shared}
+		other := &trieNode{tokens: []trieKey{3, 4}, parent: root}
+		root.children = []*trieNode{shared, other}
+		shared.children = []*trieNode{left, right}
+		return []*trieNode{root, shared, left, right, other}
+	}
+	leader, follower := forked(), forked()
+	for i, n := range leader {
+		id := pathID(n)
+		if got := nodeByPathID(leader[0], id); got != n {
+			t.Errorf("node %d: its id finds %p, want %p", i, got, n)
+		}
+		if got := nodeByPathID(follower[0], id); got != follower[i] {
+			t.Errorf("node %d: its id finds another node on a matching trie", i)
+		}
+	}
+	if pathID(nil) != 0 || nodeByPathID(leader[0], 0) != nil {
+		t.Error("the zero id names a node")
+	}
+	if got := nodeByPathID(leader[0], pathID(&trieNode{tokens: []trieKey{9}, parent: leader[0]})); got != nil {
+		t.Errorf("an id for a path outside the trie finds %p", got)
+	}
+}

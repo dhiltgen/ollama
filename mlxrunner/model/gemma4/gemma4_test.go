@@ -659,6 +659,8 @@ func TestResolveWeightPrefix(t *testing.T) {
 		{"bare", "embed_tokens.weight", ""},
 		{"language_model", "model.language_model.embed_tokens.weight", "model.language_model."},
 		{"with_model", "model.embed_tokens.weight", "model."},
+		// A split's middle ranks hold no embedding, only the final norm.
+		{"norm_only", "model.language_model.norm.weight", "model.language_model."},
 	}
 
 	for _, tt := range tests {

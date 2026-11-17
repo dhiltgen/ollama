@@ -13,15 +13,17 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/model/placement"
 	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
 func init() {
-	model.Register("Qwen3_5ForCausalLM", NewModel)
-	model.Register("Qwen3_5ForConditionalGeneration", NewModel)
-	model.Register("Qwen3NextForCausalLM", NewModel)
-	model.Register("Qwen3NextForConditionalGeneration", NewModel)
+	for _, arch := range []string{"Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration", "Qwen3NextForCausalLM", "Qwen3NextForConditionalGeneration"} {
+		model.Register(arch, NewModel)
+		placement.RegisterLayerSplit(arch, true)
+		placement.RegisterTensorSplit(arch, TensorDivides)
+	}
 }
 
 var (
@@ -95,10 +97,15 @@ type Config struct {
 
 // Model is the Qwen 3.5 model.
 type Model struct {
+	model.Splittable
+
 	EmbedTokens nn.EmbeddingLayer
 	Layers      []*Layer
 	Norm        *nn.RMSNorm
 	LMHead      nn.LinearLayer
+	// HeadShare is this rank's vocabulary share of the head when a tensor
+	// split shares it.
+	HeadShare nn.LinearLayer
 
 	MTP             *MTPHead
 	auxHiddenLayers []int
@@ -112,6 +119,9 @@ type Model struct {
 
 	tok *tokenizer.Tokenizer
 	*Config
+	// draftConfig is the whole model's config for the MTP head when Config
+	// is one tensor split rank's share; nil otherwise.
+	draftConfig *Config
 
 	weightPrefix string
 }
@@ -135,6 +145,9 @@ type Layer struct {
 	FullAttn *FullAttention
 	Linear   *GatedDeltaNet
 	MLP      MLPBlock
+
+	// split sums the partial outputs of a tensor split's blocks.
+	split *model.Split
 }
 
 // FullAttention is the full-attention branch used every N layers.
@@ -383,7 +396,8 @@ func resolveTensorPathLayout(tensors map[string]*mlx.Array) tensorPathLayout {
 		{containerPrefix: "model.language_model.", modelPrefix: "model."},
 		{containerPrefix: "model.language_model.", modelPrefix: ""},
 	} {
-		if tensors[layout.modelPath("embed_tokens.weight")] != nil {
+		// A split rank may hold no embedding; every rank holds the final norm.
+		if tensors[layout.modelPath("embed_tokens.weight")] != nil || tensors[layout.modelPath("norm.weight")] != nil {
 			return layout
 		}
 	}
@@ -861,24 +875,33 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	}
 
 	embedTokens := model.MakeEmbeddingLayer(tensors, modelPrefix+"embed_tokens", cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode, cfg.TensorQuant)
-	if embedTokens == nil {
+	if embedTokens == nil && m.Split.Embeds() {
 		return fmt.Errorf("missing embedding weight: %sembed_tokens.weight", modelPrefix)
 	}
 	m.EmbedTokens = embedTokens
+	m.Split.LearnInput(embedTokens)
 
 	m.Norm = loadNorm(tensors, modelPrefix+"norm.weight", shouldShiftNormWeights, cfg.RMSNormEps)
 	if m.Norm == nil {
 		return fmt.Errorf("missing final norm weight: %snorm.weight", modelPrefix)
 	}
 
-	if cfg.TieWordEmbeddings {
-		m.LMHead = m.EmbedTokens.AsLinear()
-	} else if lmHead := linears.Make(prefix + "lm_head"); lmHead != nil {
-		m.LMHead = lmHead
-	} else if lmHead := linears.Make("lm_head"); lmHead != nil {
-		m.LMHead = lmHead
-	} else {
-		m.LMHead = m.EmbedTokens.AsLinear()
+	// Only a split's leader samples, so at most it holds the head whole.
+	if m.Split.HoldsHead() || m.Split.SharesHead() {
+		var head nn.LinearLayer
+		if lmHead := linears.Make(prefix + "lm_head"); lmHead != nil && !cfg.TieWordEmbeddings {
+			head = lmHead
+		} else if lmHead := linears.Make("lm_head"); lmHead != nil && !cfg.TieWordEmbeddings {
+			head = lmHead
+		} else if m.EmbedTokens != nil {
+			head = m.EmbedTokens.AsLinear()
+		} else {
+			return fmt.Errorf("missing lm_head and the embedding a tied head projects through")
+		}
+		var err error
+		if m.LMHead, m.HeadShare, err = m.Split.PlaceHead(head); err != nil {
+			return err
+		}
 	}
 
 	useQuantizedExperts := model.SupportsGatherQMM(cfg.QuantMode, cfg.QuantBits)
@@ -896,11 +919,17 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	}
 
 	for i := range cfg.NumHiddenLayers {
+		if !m.Split.Owns(int(i)) {
+			continue
+		}
 		layerPrefix := fmt.Sprintf("%slayers.%d", modelPrefix, i)
-		layer, err := loadLayer(linears, tensors, cfg, layerPrefix, layerIsLinear(cfg, i), layerUsesMoE(cfg, i), useQuantizedExperts, shouldShiftNormWeights)
+		layer, err := model.LoadLayer(m.Split, tensors, layerPrefix+".", m.Split.Tensor(), func() (*Layer, error) {
+			return loadLayer(linears, tensors, cfg, layerPrefix, layerIsLinear(cfg, i), layerUsesMoE(cfg, i), useQuantizedExperts, shouldShiftNormWeights)
+		}, func(l *Layer, s *nn.Shard) error { return l.shard(cfg, s) })
 		if err != nil {
 			return err
 		}
+		layer.split = m.Split
 		m.Layers[i] = layer
 	}
 
@@ -912,7 +941,18 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 			return err
 		}
 	}
+	// A tensor split's layers hold this rank's heads; the leader's draft head
+	// stays whole unless every rank drafts on its share.
+	if m.Split.Tensor() {
+		if !m.Split.SharesHead() {
+			m.draftConfig = cfg
+		}
+		m.Config = localConfig(cfg, m.Split.Cut())
+	}
 
+	if !m.Split.Encodes() {
+		return nil
+	}
 	return m.loadVisionWeights(tensors, linears)
 }
 
@@ -1054,9 +1094,15 @@ func (m *Model) loadMTPHead(linears model.LinearFactory, tensors map[string]*mlx
 		return fmt.Errorf("mtp head: missing enorm/hnorm/fc/norm tensors")
 	}
 
-	layer, err := loadLayer(linears, tensors, cfg, mtpPrefix+"layers.0", false, cfg.NumExperts > 0, useQuantizedExperts, shiftNorms)
+	// Where the head is shared every rank drafts, on its share of this layer.
+	layer, err := model.LoadLayer(m.Split, tensors, mtpPrefix+"layers.0.", m.Split.SharesHead(), func() (*Layer, error) {
+		return loadLayer(linears, tensors, cfg, mtpPrefix+"layers.0", false, cfg.NumExperts > 0, useQuantizedExperts, shiftNorms)
+	}, func(l *Layer, s *nn.Shard) error { return l.shard(cfg, s) })
 	if err != nil {
 		return err
+	}
+	if m.Split.SharesHead() {
+		layer.split = m.Split
 	}
 	head.Layer = layer
 
@@ -1266,9 +1312,9 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positions *
 	} else {
 		r = l.FullAttn.Forward(normed, b, c, positions, B, L, cfg, mropeCos, mropeSin)
 	}
-	h := mlx.Add(x, r)
+	h := mlx.Add(x, l.split.Reduce(r))
 	r = l.MLP.Forward(l.PostAttentionNorm.Forward(h, cfg.RMSNormEps), cfg)
-	return mlx.Add(h, r)
+	return mlx.Add(h, l.split.Reduce(r))
 }
 
 func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden *mlx.Array) {
@@ -1276,7 +1322,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 	B, L := int32(dims[0]), int32(dims[1])
 	positions := mlx.FromValues(b.SeqOffsets, len(b.SeqOffsets))
 
-	h := m.EmbedTokens.Forward(b.InputIDs)
+	h := m.Split.Input(m.EmbedTokens, b.InputIDs)
 	if len(b.Media) > 0 {
 		h = m.scatterMedia(h, b, 0)
 	}
@@ -1290,6 +1336,10 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 
 	var features []*mlx.Array
 	for i, layer := range m.Layers {
+		h = m.Split.Handoff(i, h)
+		if !m.Split.Owns(i) {
+			continue
+		}
 		var c cache.Layer
 		if caches != nil && i < len(caches) {
 			c = caches[i]
@@ -1299,16 +1349,22 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 			features = append(features, h)
 		}
 	}
+	h = m.Split.Handoff(len(m.Layers), h)
 	out := m.Norm.Forward(h, m.RMSNormEps)
-	if len(features) > 0 {
-		return out, mlx.Concatenate(features, -1)
-	}
-	return out, out
+	return m.Split.Taps(out, m.auxHiddenLayers, features)
 }
 
 func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
 	return m.LMHead.Forward(x)
 }
+
+func (m *Model) HeadShared() bool { return m.HeadShare != nil }
+
+func (m *Model) UnembedShared(x *mlx.Array) *mlx.Array {
+	return m.Split.Gather(m.HeadShare.Forward(x))
+}
+
+func (m *Model) RawLogitsShare(x *mlx.Array) *mlx.Array { return m.HeadShare.Forward(x) }
 
 // mtpDraft is the model viewed as its own draft: the same struct, carrying
 // the DraftModel method set for the inline MTP head.
@@ -1325,7 +1381,12 @@ func (m *mtpDraft) NewCaches() []cache.Cache {
 // LoadWeights does nothing: an inline head's weights load with the target's.
 func (m *mtpDraft) LoadWeights(map[string]*mlx.Array) error { return nil }
 
-func (m *mtpDraft) Unembed(x *mlx.Array) *mlx.Array { return (*Model)(m).Unembed(x) }
+func (m *mtpDraft) Unembed(x *mlx.Array) *mlx.Array {
+	if m.Split.SharesHead() {
+		return (*Model)(m).UnembedShared(x)
+	}
+	return (*Model)(m).Unembed(x)
+}
 
 // SelfDraft returns the model's drafting view, or nil when no MTP head was
 // loaded. The methods exist either way, so this is what decides availability.
@@ -1353,12 +1414,16 @@ func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden
 	h := m.MTP.Hnorm.Forward(b.Hidden, m.RMSNormEps)
 	fused := m.MTP.FC.Forward(emb.Concatenate(-1, h))
 
+	cfg := m.Config
+	if m.draftConfig != nil {
+		cfg = m.draftConfig
+	}
 	var mropeCos, mropeSin *mlx.Array
 	if mp := ropePositions(b, L); mp != nil {
-		mropeCos, mropeSin = mropeCosSin(m.Config, mp, L)
+		mropeCos, mropeSin = mropeCosSin(cfg, mp, L)
 	}
 
-	out := m.MTP.Layer.Forward(fused, b, draftCaches[0], positions, B, L, m.Config, mropeCos, mropeSin)
+	out := m.MTP.Layer.Forward(fused, b, draftCaches[0], positions, B, L, cfg, mropeCos, mropeSin)
 	hidden = m.MTP.Norm.Forward(out, m.RMSNormEps)
 	return hidden, hidden
 }
@@ -1394,8 +1459,23 @@ func (m *Model) NewCaches() []cache.Cache {
 func (m *Model) SetAuxHiddenLayers(layers []int) { m.auxHiddenLayers = append([]int(nil), layers...) }
 
 // TokenEmbeddings is the raw lookup, for a draft that embeds with the
-// target's table.
-func (m *Model) TokenEmbeddings(ids *mlx.Array) *mlx.Array { return m.EmbedTokens.Forward(ids) }
+// target's table; nil on a split rank that holds no table.
+func (m *Model) TokenEmbeddings(ids *mlx.Array) *mlx.Array {
+	if m.EmbedTokens == nil {
+		return nil
+	}
+	return m.EmbedTokens.Forward(ids)
+}
 
-// RawLogits is the head projection without any output decoration.
-func (m *Model) RawLogits(hidden *mlx.Array) *mlx.Array { return m.LMHead.Forward(hidden) }
+// RawLogits is the head projection without any output decoration; nil on a
+// split rank that holds no head. When every rank drafts in step, every rank
+// projects its share.
+func (m *Model) RawLogits(hidden *mlx.Array) *mlx.Array {
+	if m.Split.SharesHead() {
+		return m.UnembedShared(hidden)
+	}
+	if m.LMHead == nil {
+		return nil
+	}
+	return m.LMHead.Forward(hidden)
+}

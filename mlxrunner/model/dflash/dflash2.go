@@ -50,6 +50,10 @@ func (m *model2) AdaptiveDraftDepth() bool {
 	return ok && t.AdaptiveDraftDepth()
 }
 
+// CandidateCount is how many candidate IDs Select keeps per row, known from
+// the config before any weights load.
+func (m *model2) CandidateCount() int { return m.SelectorTopK }
+
 func (c *Config) validateDFlash2() error {
 	if c.ConvGroupSize <= 0 || int(c.HiddenSize)%c.ConvGroupSize != 0 || c.ConvKernelSize <= 0 || c.ConvKernelSize > c.BlockSize {
 		return fmt.Errorf("dflash2 requires a convolution group dividing hidden_size and a kernel size in [1, block_size]: conv_group_size %d, hidden_size %d, conv_kernel_size %d, block_size %d", c.ConvGroupSize, c.HiddenSize, c.ConvKernelSize, c.BlockSize)
@@ -98,6 +102,10 @@ func (m *model2) LoadWeights(tensors map[string]*mlx.Array) error {
 		return err
 	}
 	m.Selector = &candidateSelector{Projection: projection, Predecessor: pred, Successor: succ, TopK: m.SelectorTopK}
+	if m.split.SharesHead() && !m.split.Leads() {
+		// Only the leader selects; the others need just the candidate count.
+		m.Selector = &candidateSelector{TopK: m.SelectorTopK}
+	}
 	return nil
 }
 
@@ -189,13 +197,18 @@ type candidateSelector struct {
 	TopK        int
 }
 
+// Candidates implements model.BlockSelector: each row's top_k unary
+// candidates. Drafting in step, every rank keeps its vocabulary share's and
+// one small exchange picks among them.
+func (m *model2) Candidates(hidden *mlx.Array) (ids, logits *mlx.Array) {
+	return m.split.TopK(m.headShare(hidden), m.Selector.TopK)
+}
+
 // Select implements model.BlockSelector.
-func (m *model2) Select(hidden, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array) {
+func (m *model2) Select(hidden, ids, unary, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, outIDs, probs *mlx.Array) {
 	s := m.Selector
-	b, length := logits.Dim(0), logits.Dim(1)
+	b, length := ids.Dim(0), ids.Dim(1)
 	k := s.TopK
-	ids = mlx.TopKIndices(logits, k)
-	unary := logits.TakeAlongAxis(ids, -1)
 	var capValue float32
 	after := false
 	if m.Model != nil && m.Config != nil {

@@ -28,6 +28,34 @@ type candidateUnembedder interface {
 	UnembedCandidates(hidden, candidates *mlx.Array) *mlx.Array
 }
 
+// sharedCandidateUnembedder projects candidate rows from a tensor split's
+// vocabulary shares; every rank calls it in step.
+type sharedCandidateUnembedder interface {
+	UnembedCandidatesShared(hidden, candidates *mlx.Array) *mlx.Array
+}
+
+// scoreCandidates returns the logits of candidates after the last of tokens in
+// hidden. Where a split shares the head, every rank calls it alike and gets the
+// same logits; elsewhere a split's other ranks hold no head and get hidden
+// back, which they evaluate so its collectives run.
+func (r *Runner) scoreCandidates(hidden *mlx.Array, tokens, candidates []int32) *mlx.Array {
+	last := hidden.Slice(mlx.Slice(), mlx.Slice(len(tokens)-1, len(tokens)), mlx.Slice())
+	ids := mlx.FromValues(candidates, len(candidates))
+	if r.sharedHead != nil {
+		if m, ok := r.Model.(sharedCandidateUnembedder); ok {
+			return m.UnembedCandidatesShared(last, ids)
+		}
+		return r.sharedHead.UnembedShared(last).Reshape(-1).TakeAxis(ids, 0)
+	}
+	if r.follows() {
+		return last
+	}
+	if m, ok := r.Model.(candidateUnembedder); ok {
+		return m.UnembedCandidates(last, ids)
+	}
+	return r.Model.Unembed(last).Reshape(-1).TakeAxis(ids, 0)
+}
+
 func (r *Runner) scoreHandler(w http.ResponseWriter, req *http.Request) {
 	var input llm.ScoreRequest
 	if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
@@ -121,16 +149,9 @@ func (r *Runner) scoreRows(ctx context.Context, rows []scoreRow, prefix int) ([]
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		restored, err := r.forwardHidden(ctx, &model.PreparedRequest{Tokens: row.tokens, ScorePrefix: prefix}, nil, func(hidden *mlx.Array) error {
-			last := hidden.Slice(mlx.Slice(), mlx.Slice(len(row.tokens)-1, len(row.tokens)), mlx.Slice())
-			ids := mlx.FromValues(row.candidates, len(row.candidates))
-			var selected *mlx.Array
-			if m, ok := r.Model.(candidateUnembedder); ok {
-				selected = m.UnembedCandidates(last, ids)
-			} else {
-				selected = r.Model.Unembed(last).Reshape(-1).TakeAxis(ids, 0)
-			}
-			result[i] = selected.AsType(mlx.DTypeFloat32).Floats()
+		wire := &evaluationWire{Score: &scoreWire{Tokens: row.tokens, Prefix: prefix, Candidates: row.candidates}}
+		restored, err := r.forwardHiddenWire(ctx, &model.PreparedRequest{Tokens: row.tokens, ScorePrefix: prefix}, nil, wire, func(hidden *mlx.Array) error {
+			result[i] = r.scoreCandidates(hidden, row.tokens, row.candidates).AsType(mlx.DTypeFloat32).Floats()
 			return nil
 		})
 		cached += restored

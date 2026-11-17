@@ -120,6 +120,8 @@ type Model struct {
 	*Config
 
 	target draftTarget
+	// split is the target's tensor split when every rank drafts in step.
+	split *model.Split
 
 	tensorPrefix string
 
@@ -139,6 +141,8 @@ type Layer struct {
 	// DFlash2's convolutions around each sublayer; nil for DFlash, where they pass through.
 	AttentionConv *convolution
 	MLPConv       *convolution
+
+	split *model.Split
 }
 
 // Attention holds a q projection and a fused k|v projection: split
@@ -331,6 +335,11 @@ func newModel(root *model.Root, targetModel model.Model, ctxLayerNorm bool) (*Mo
 	if !ok {
 		return nil, fmt.Errorf("dflash draft is not supported with this target model")
 	}
+	if split := model.SplitOf(target); split.SharesHead() {
+		if err := canShard(cfg, split.Cut()); err != nil {
+			return nil, fmt.Errorf("dflash draft on a tensor split: %w: %w", err, model.ErrDraftUnsupported)
+		}
+	}
 
 	var trained struct {
 		NumTargetLayers int `json:"num_target_layers"`
@@ -351,19 +360,23 @@ func newModel(root *model.Root, targetModel model.Model, ctxLayerNorm bool) (*Mo
 	}
 
 	// The manifest can pair any draft with any target; probe the borrowed
-	// table and head (static shapes, nothing evaluated) to verify the fit.
-	emb := target.TokenEmbeddings(mlx.FromValues([]int32{0}, 1, 1))
-	if w := emb.Dim(2); w != int(cfg.HiddenSize) {
-		return nil, fmt.Errorf("dflash draft trained for hidden size %d, target has %d", cfg.HiddenSize, w)
-	}
-	// A target may score a prefix of the draft's vocabulary, leaving out the
-	// padded rows a checkpoint stores but never predicts.
-	vocab := target.RawLogits(emb).Dim(2)
-	if cfg.VocabSize > 0 && vocab > int(cfg.VocabSize) {
-		return nil, fmt.Errorf("dflash draft trained for a %d-token vocabulary, target has %d", cfg.VocabSize, vocab)
-	}
-	if cfg.MaskTokenID < 0 || int(cfg.MaskTokenID) >= vocab {
-		return nil, fmt.Errorf("dflash mask token %d outside the target's %d-token vocabulary", cfg.MaskTokenID, vocab)
+	// table and head (static shapes, nothing evaluated) to verify the fit. A
+	// split rank may hold neither; only the leader drafts, but every rank taps.
+	if emb := target.TokenEmbeddings(mlx.FromValues([]int32{0}, 1, 1)); emb != nil {
+		if w := emb.Dim(2); w != int(cfg.HiddenSize) {
+			return nil, fmt.Errorf("dflash draft trained for hidden size %d, target has %d", cfg.HiddenSize, w)
+		}
+		if logits := target.RawLogits(emb); logits != nil {
+			// A target may score a prefix of the draft's vocabulary, leaving out
+			// the padded rows a checkpoint stores but never predicts.
+			vocab := logits.Dim(2)
+			if cfg.VocabSize > 0 && vocab > int(cfg.VocabSize) {
+				return nil, fmt.Errorf("dflash draft trained for a %d-token vocabulary, target has %d", cfg.VocabSize, vocab)
+			}
+			if cfg.MaskTokenID < 0 || int(cfg.MaskTokenID) >= vocab {
+				return nil, fmt.Errorf("dflash mask token %d outside the target's %d-token vocabulary", cfg.MaskTokenID, vocab)
+			}
+		}
 	}
 	target.SetAuxHiddenLayers(cfg.TargetLayerIDs)
 
@@ -487,6 +500,11 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 			return fmt.Errorf("dflash layer %d: missing norm weights", i)
 		}
 		m.Layers[i] = layer
+	}
+	if split := model.SplitOf(m.target); split.SharesHead() {
+		if err := m.shard(split); err != nil {
+			return fmt.Errorf("%w: %w", err, model.ErrDraftUnsupported)
+		}
 	}
 	return nil
 }
@@ -637,8 +655,21 @@ func (m *Model) NewCaches() []cache.Cache {
 }
 
 func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
-	if m.LMHead != nil {
+	if m.split.SharesHead() {
+		return m.split.Gather(m.headShare(x))
+	}
+	return m.headShare(x)
+}
+
+// headShare is this rank's vocabulary share of x's logits when every rank
+// drafts in step, cut as Split.TopK and Gather expect, and all of them
+// otherwise.
+func (m *Model) headShare(x *mlx.Array) *mlx.Array {
+	switch {
+	case m.LMHead != nil:
 		return m.LMHead.Forward(x)
+	case m.split.SharesHead():
+		return m.target.(model.SharedHead).RawLogitsShare(x)
 	}
 	return m.target.RawLogits(x)
 }
@@ -702,10 +733,10 @@ func (m *Model) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, a
 			normed = layer.InputNorm.Forward(x, m.RMSNormEps)
 		}
 		hA, tapsA := layer.AttentionConv.prepare(normed)
-		hA = layer.Attention.Forward(hA, ctxK, ctxV, kv[i], bb, blockPositions, mask, B, L, m.Config)
+		hA = layer.split.Reduce(layer.Attention.Forward(hA, ctxK, ctxV, kv[i], bb, blockPositions, mask, B, L, m.Config))
 		x, normed = dflashConvAddNorm(x, hA, tapsA, layer.AttentionConv, layer.PostAttnNorm, m.RMSNormEps)
 		hM, tapsM := layer.MLPConv.prepare(normed)
-		hM = layer.MLP.Forward(hM)
+		hM = layer.split.Reduce(layer.MLP.Forward(hM))
 		next := m.Norm
 		if i+1 < len(m.Layers) {
 			next = m.Layers[i+1].InputNorm

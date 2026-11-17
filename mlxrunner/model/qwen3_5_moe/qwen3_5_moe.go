@@ -3,12 +3,14 @@ package qwen3_5_moe
 
 import (
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/model/placement"
 	"github.com/ollama/ollama/mlxrunner/model/qwen3_5"
 )
 
 func init() {
-	model.Register("Qwen3_5MoeForConditionalGeneration", qwen3_5.NewModel)
-	model.Register("Qwen3_5MoeForCausalLM", qwen3_5.NewModel)
-	model.Register("Qwen3NextMoeForConditionalGeneration", qwen3_5.NewModel)
-	model.Register("Qwen3NextMoeForCausalLM", qwen3_5.NewModel)
+	for _, arch := range []string{"Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM", "Qwen3NextMoeForConditionalGeneration", "Qwen3NextMoeForCausalLM"} {
+		model.Register(arch, qwen3_5.NewModel)
+		placement.RegisterLayerSplit(arch, true)
+		placement.RegisterTensorSplit(arch, qwen3_5.TensorDivides)
+	}
 }

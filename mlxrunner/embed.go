@@ -164,9 +164,57 @@ func (r *Runner) runEmbed(ctx context.Context, request embeddingRequest) (embedW
 	if err := ctx.Err(); err != nil {
 		return embedWireResponse{}, err
 	}
+	prepared, items, err := r.prepareEmbed(request)
+	if err != nil {
+		return embedWireResponse{}, err
+	}
+	tokens := prepared.Tokens
+	// Decided before the request is queued, so a split's ranks never part over it.
+	budget, err := r.embedCapacity(ctx)
+	if err != nil {
+		return embedWireResponse{}, err
+	}
+	if need := PredictedEmbedAllocationBytes(len(tokens), embedHiddenSize(r.Model)); budget > 0 && need > budget {
+		return embedWireResponse{}, api.StatusError{
+			StatusCode:   http.StatusRequestEntityTooLarge,
+			ErrorMessage: fmt.Sprintf("embedding request would allocate %d bytes (budget %d); reduce input length or parallel load", need, budget),
+		}
+	}
+	var embedding []float32
+	err = r.scheduleEvaluation(ctx, tokens, items, &evaluationWire{Embed: &request}, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
+		return r.openEvaluation(slot, prepared, items, func(hidden *mlx.Array) error {
+			rows := hidden.Reshape(hidden.Dim(1), hidden.Dim(2))
+			embedding = meanPoolAndNormalize(rows, len(tokens))
+			return nil
+		}, peers...), nil
+	})
+	if err != nil {
+		return embedWireResponse{}, err
+	}
+	return embedWireResponse{Embedding: embedding, PromptEvalCount: len(tokens)}, nil
+}
 
-	fail := func(code int, err error) (embedWireResponse, error) {
-		return embedWireResponse{}, api.StatusError{StatusCode: code, ErrorMessage: err.Error()}
+// embedCapacity is EmbedCapacityBudget, read once on the MLX worker.
+func (r *Runner) embedCapacity(ctx context.Context) (int64, error) {
+	if budget := r.embedBudget.Load(); budget != 0 {
+		return budget, nil
+	}
+	var budget int64
+	if err := r.onMLX(ctx, func() error {
+		budget = EmbedCapacityBudget()
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	r.embedBudget.Store(budget)
+	return budget, nil
+}
+
+// prepareEmbed tokenizes an embedding request and prepares its media. A split's
+// other ranks prepare the leader's request the same way to run its forwards.
+func (r *Runner) prepareEmbed(request embeddingRequest) (*model.PreparedRequest, []mediaItem, error) {
+	fail := func(code int, err error) (*model.PreparedRequest, []mediaItem, error) {
+		return nil, nil, api.StatusError{StatusCode: code, ErrorMessage: err.Error()}
 	}
 
 	// EmbedMedia is the narrow surface gemma4embedding (and any future
@@ -267,27 +315,7 @@ func (r *Runner) runEmbed(ctx context.Context, request embeddingRequest) (embedW
 	if err != nil {
 		return fail(http.StatusBadRequest, err)
 	}
-	var embedding []float32
-	err = r.scheduleEvaluation(ctx, tokens, items, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
-		// Device queries and array operations stay on the MLX worker.
-		if budget := EmbedCapacityBudget(); budget > 0 {
-			if need := PredictedEmbedAllocationBytes(len(tokens), embedHiddenSize(r.Model)); need > budget {
-				return nil, api.StatusError{
-					StatusCode:   http.StatusRequestEntityTooLarge,
-					ErrorMessage: fmt.Sprintf("embedding request would allocate %d bytes (budget %d); reduce input length or parallel load", need, budget),
-				}
-			}
-		}
-		return r.openEvaluation(slot, prepared, items, func(hidden *mlx.Array) error {
-			rows := hidden.Reshape(hidden.Dim(1), hidden.Dim(2))
-			embedding = meanPoolAndNormalize(rows, len(tokens))
-			return nil
-		}, peers...), nil
-	})
-	if err != nil {
-		return embedWireResponse{}, err
-	}
-	return embedWireResponse{Embedding: embedding, PromptEvalCount: len(tokens)}, nil
+	return prepared, items, nil
 }
 
 // looksLikeImage / looksLikeAudio sniff the container headers the runner

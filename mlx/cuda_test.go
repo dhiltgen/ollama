@@ -74,3 +74,30 @@ func TestCUDACompilationTargets(t *testing.T) {
 		}
 	})
 }
+
+// The server's capability check accepts the architectures this build targets
+// and refuses one no current build targets.
+func TestCUDACapabilitySupported(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		if !CUDAIsAvailable() {
+			t.Skip("MLX CUDA not available")
+		}
+		targets, err := cudaCompilationTargets()
+		if err != nil || len(targets) == 0 {
+			t.Fatalf("compilation targets %v: %v", targets, err)
+		}
+		for _, value := range targets {
+			target, err := parseCUDACompilationTarget(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			major, minor := target.capability/10, target.capability%10
+			if supported, err := CUDACapabilitySupported(major, minor); err != nil || !supported {
+				t.Errorf("CUDACapabilitySupported(%d, %d) for target %s = %v, %v; want true", major, minor, value, supported, err)
+			}
+		}
+		if supported, err := CUDACapabilitySupported(3, 0); err != nil || supported {
+			t.Errorf("CUDACapabilitySupported(3, 0) = %v, %v; want false", supported, err)
+		}
+	})
+}
