@@ -61,6 +61,8 @@ type AssistantLayer struct {
 	MLP         *MLP
 	LayerScalar *mlx.Array
 	IsSliding   bool
+
+	split *model.Split
 }
 
 type AssistantAttention struct {
@@ -129,6 +131,15 @@ func newAssistantModel(root *model.Root, target model.Model) (model.DraftModel, 
 	targetGemma, ok := target.(*Model)
 	if !ok {
 		return nil, fmt.Errorf("gemma4 assistant requires gemma4 target, got %T", target)
+	}
+	if split := targetGemma.Split; split.Tensor() {
+		if !split.SharesHead() {
+			return nil, fmt.Errorf("gemma4 assistant reads whole KV caches a tensor split cuts: %w", model.ErrDraftUnsupported)
+		}
+		cut := split.Cut()
+		if localConfig(&cfg.TextConfig, cut); cut.Err() != nil {
+			return nil, fmt.Errorf("gemma4 assistant on a tensor split: %w: %w", cut.Err(), model.ErrDraftUnsupported)
+		}
 	}
 	if cfg.BackboneHiddenSize != 0 && cfg.BackboneHiddenSize != targetGemma.HiddenSize {
 		return nil, fmt.Errorf("assistant backbone hidden size %d does not match target hidden size %d", cfg.BackboneHiddenSize, targetGemma.HiddenSize)
@@ -233,6 +244,17 @@ func (m *AssistantModel) LoadWeights(tensors map[string]*mlx.Array) error {
 		}
 
 		m.Layers[i] = layer
+	}
+
+	// Every rank drafts on its share of the assistant's heads and channels.
+	if split := m.target.Split; split.SharesHead() {
+		for i, layer := range m.Layers {
+			if err := layer.shard(&m.TextConfig, split.Cut()); err != nil {
+				return fmt.Errorf("assistant layer %d of a tensor split: %w: %w", i, err, model.ErrDraftUnsupported)
+			}
+			layer.split = split
+		}
+		m.TextConfig = *localConfig(&m.TextConfig, split.Cut())
 	}
 
 	m.precomputeScaledWeights()
@@ -347,12 +369,12 @@ func (m *AssistantModel) applyCentroidMasking(hidden *mlx.Array) *mlx.Array {
 
 func (l *AssistantLayer) Forward(x *mlx.Array, b *batch.Batch, positions *mlx.Array, B, L int32, cfg *TextConfig, sliding, full *nn.KVHistory) *mlx.Array {
 	normed := mlx.RMSNormFn(x, l.InputNormScaled, cfg.RMSNormEps)
-	attnOut := l.Attention.Forward(normed, b, positions, B, L, l.IsSliding, cfg, sliding, full)
+	attnOut := l.split.Reduce(l.Attention.Forward(normed, b, positions, B, L, l.IsSliding, cfg, sliding, full))
 	attnOut = mlx.RMSNormFn(attnOut, l.PostAttnNormScaled, cfg.RMSNormEps)
 	h := mlx.Add(x, attnOut)
 
 	normed = mlx.RMSNormFn(h, l.PreFFNormScaled, cfg.RMSNormEps)
-	mlpOut := l.MLP.Forward(normed)
+	mlpOut := l.split.Reduce(l.MLP.Forward(normed))
 	mlpOut = mlx.RMSNormFn(mlpOut, l.PostFFNormScaled, cfg.RMSNormEps)
 	h = mlx.Add(h, mlpOut)
 

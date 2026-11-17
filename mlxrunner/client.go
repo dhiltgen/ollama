@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,11 +51,29 @@ type Client struct {
 	cmd                 *exec.Cmd
 	stdin               io.WriteCloser
 	closed              bool
+
+	// rank is this runner's place in a split across GPUs; nil when it
+	// runs the whole model.
+	rank *rank
+	// followers are the split's other ranks, held by its leader's client,
+	// which serves the model.
+	followers []*Client
+	// gpu is the one GPU this runner computes on; nil when it uses none.
+	gpu *ml.DeviceID
 }
 
 const runnerShutdownTimeout = 5 * time.Second
 
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
+
+// ErrDoesNotFit marks a whole model refused because this device's GPUs cannot
+// hold it, even split across them.
+var ErrDoesNotFit = errors.New("model does not fit")
+
+// doesNotFit keeps the load's own message and matches ErrDoesNotFit.
+type doesNotFit struct{ error }
+
+func (doesNotFit) Is(target error) bool { return target == ErrDoesNotFit }
 
 // NewClient prepares a new MLX runner client for LLM models.
 // The subprocess is not started until Load() is called.
@@ -94,6 +113,13 @@ func CheckRuntime() error {
 
 // WaitUntilRunning waits for the subprocess to be ready.
 func (c *Client) WaitUntilRunning(ctx context.Context) error {
+	if len(c.followers) > 0 {
+		return c.waitSplit(ctx)
+	}
+	return c.waitUntilRunning(ctx)
+}
+
+func (c *Client) waitUntilRunning(ctx context.Context) error {
 	timeout := time.After(envconfig.LoadTimeout())
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -148,6 +174,30 @@ type CompletionResponse struct {
 
 // Close asks the subprocess to stop, with a deadline for unresponsive runners.
 func (c *Client) Close() error {
+	if len(c.followers) > 0 {
+		// Mark the split closing before its ranks exit, which would read as a crash.
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		// A rank killed inside a collective can leave its GPU spinning after it
+		// exits. The leader stops at a round boundary once its control pipe
+		// closes, and the others, which ignore their own pipes, exit once it
+		// ends their round stream; ranks still running when the grace period
+		// ends are killed. Once any rank has exited no collective can finish,
+		// so the rest are killed at once.
+		if !c.HasExited() && c.closeControl() {
+			deadline := time.Now().Add(splitStopGrace)
+			c.awaitExit(deadline)
+			for _, follower := range c.followers {
+				follower.awaitExit(deadline)
+			}
+		}
+		for _, follower := range c.followers {
+			follower.kill()
+			follower.Close()
+		}
+		c.kill()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -170,6 +220,52 @@ func (c *Client) Close() error {
 		c.cmd = nil
 	}
 	return nil
+}
+
+// splitStopGrace bounds how long a split's ranks get to stop on their own. The
+// leader stops after its current round, well under a second even for a
+// prefill chunk; only a hung leader waits it out.
+var splitStopGrace = 5 * time.Second
+
+// closeControl closes a started runner's control pipe, which asks it to stop,
+// and reports whether it had one.
+func (c *Client) closeControl() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stdin == nil {
+		return false
+	}
+	c.stdin.Close()
+	c.stdin = nil
+	return true
+}
+
+// kill ends a started runner process that has not exited.
+func (c *Client) kill() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cmd == nil || c.cmd.Process == nil {
+		return
+	}
+	select {
+	case <-c.done:
+	default:
+		_ = c.cmd.Process.Kill()
+	}
+}
+
+// awaitExit waits until deadline for a started runner process to exit.
+func (c *Client) awaitExit(deadline time.Time) {
+	c.mu.Lock()
+	started := c.cmd != nil
+	c.mu.Unlock()
+	if !started {
+		return
+	}
+	select {
+	case <-c.done:
+	case <-time.After(time.Until(deadline)):
+	}
 }
 
 // requestGrammar returns the structural tag the runner decodes under: the
@@ -431,6 +527,11 @@ func (c *Client) GetPort() int {
 
 // HasExited implements llm.LlamaServer.
 func (c *Client) HasExited() bool {
+	for _, follower := range c.followers {
+		if follower.HasExited() {
+			return true
+		}
+	}
 	select {
 	case <-c.done:
 		return true
@@ -439,31 +540,104 @@ func (c *Client) HasExited() bool {
 	}
 }
 
-// Load checks whether the model fits in GPU memory and starts the subprocess.
+// Load checks whether the model fits in GPU memory and starts the subprocess
+// on the roomiest GPU, or one per GPU when the model fits only split across
+// several, or OLLAMA_SCHED_SPREAD spreads it.
 func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
+	if runnable := runnableGPUs(gpus); len(runnable) > 0 {
+		gpus = runnable
+	}
 	if len(gpus) > 0 {
 		modelSize := c.memory.Load()
-		// We currently only use the first GPU with MLX
-		available := gpus[0].FreeMemory
-		if requireFull && gpus[0].Integrated && systemInfo.FreeMemory > 0 && systemInfo.FreeMemory < available {
-			available = systemInfo.FreeMemory
+		room := func(gpu ml.DeviceInfo) uint64 {
+			available, _ := loadMemory(systemInfo, gpu, requireFull)
+			return available
 		}
-		overhead := gpus[0].MinimumMemory() + envconfig.GpuOverhead()
-		if available > overhead {
-			available -= overhead
-		} else {
-			available = 0
+		gpu := roomiest(gpus, room)
+		available, overhead := loadMemory(systemInfo, gpu, requireFull)
+		var splitErr error
+		if modelSize > available || envconfig.SchedSpread() {
+			split, kind, err := c.planSplit(gpus, room)
+			if err != nil {
+				slog.Info("not splitting model across GPUs", "model", c.modelName, "reason", err)
+				splitErr = err
+			} else if split != nil {
+				return nil, c.loadSplit(split, kind)
+			}
 		}
-
 		if modelSize > available {
 			if requireFull {
 				return nil, llm.ErrLoadRequiredFull
 			}
-			return nil, fmt.Errorf("model requires %s but only %s are available (after %s overhead)", format.HumanBytes2(modelSize), format.HumanBytes2(available), format.HumanBytes2(overhead))
+			err := fmt.Errorf("model requires %s but only %s are available (after %s overhead)", format.HumanBytes2(modelSize), format.HumanBytes2(available), format.HumanBytes2(overhead))
+			if splitErr != nil {
+				err = fmt.Errorf("%w; it cannot be split across GPUs: %v", err, splitErr)
+			}
+			return nil, doesNotFit{err}
+		}
+		gpus = []ml.DeviceInfo{gpu}
+	}
+	return nil, c.start(gpus)
+}
+
+// runnableGPUs drops the CUDA GPUs this MLX build has no code for, which a
+// runner refuses at start (mlx.CheckCUDADeviceSupport), so neither the GPU
+// choice nor a split's ranks land on one. A GPU is kept when its compute
+// capability is unknown or the build cannot be asked; the runner then decides.
+func runnableGPUs(gpus []ml.DeviceInfo) []ml.DeviceInfo {
+	if _, err := mlx.LoadedLibraryPath(); err != nil {
+		return gpus
+	}
+	return slices.DeleteFunc(slices.Clone(gpus), func(gpu ml.DeviceInfo) bool {
+		if gpu.Library != "CUDA" || gpu.ComputeMajor <= 0 {
+			return false
+		}
+		supported, err := mlx.CUDACapabilitySupported(gpu.ComputeMajor, gpu.ComputeMinor)
+		if err != nil {
+			slog.Debug("cannot tell whether MLX supports a GPU", "gpu", gpu.ID, "compute", gpu.Compute(), "error", err)
+			return false
+		}
+		if !supported {
+			slog.Info("skipping a GPU this MLX build does not support", "gpu", gpu.ID, "description", gpu.Description, "compute", gpu.Compute())
+		}
+		return !supported
+	})
+}
+
+// roomiest is the GPU with the most room on the first GPU's backend, the one
+// the runner uses; the earliest wins a tie.
+func roomiest(gpus []ml.DeviceInfo, room func(ml.DeviceInfo) uint64) ml.DeviceInfo {
+	best := gpus[0]
+	for _, gpu := range gpus[1:] {
+		if gpu.Library == best.Library && room(gpu) > room(best) {
+			best = gpu
 		}
 	}
+	return best
+}
 
-	// Find a free port
+// loadMemory is the memory available to load a model on gpu after the
+// backend's overhead.
+func loadMemory(systemInfo ml.SystemInfo, gpu ml.DeviceInfo, requireFull bool) (available, overhead uint64) {
+	available = gpu.FreeMemory
+	if requireFull && gpu.Integrated && systemInfo.FreeMemory > 0 && systemInfo.FreeMemory < available {
+		available = systemInfo.FreeMemory
+	}
+	overhead = gpu.MinimumMemory() + envconfig.GpuOverhead()
+	if available > overhead {
+		return available - overhead, overhead
+	}
+	return 0, overhead
+}
+
+// start launches the runner subprocess on gpus, which holds the one GPU it
+// uses, if any.
+func (c *Client) start(gpus []ml.DeviceInfo) error {
+	if len(gpus) == 1 {
+		c.gpu = &gpus[0].DeviceID
+	}
+	// Find a free port. Another process can take it before the runner binds it; the runner then
+	// exits with an error, and the launcher should retry with a fresh port (not yet implemented).
 	port := 0
 	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
 		if l, err := net.ListenTCP("tcp", a); err == nil {
@@ -479,7 +653,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	// Get the current executable path
 	exe, err := os.Executable()
 	if err != nil {
-		return nil, fmt.Errorf("unable to lookup executable path: %w", err)
+		return fmt.Errorf("unable to lookup executable path: %w", err)
 	}
 	if eval, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = eval
@@ -488,9 +662,16 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	// Spawn subprocess: ollama runner --model <name> --port <port>
 	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()), "--parent-pipe")
 	cmd.Env = os.Environ()
+	setRunnerDevice(cmd, gpus)
+	if c.rank != nil {
+		cmd.Args = append(cmd.Args, "--distributed", "nccl", "--split", string(c.rank.kind), "--split-control", c.rank.control)
+		for k, v := range c.rank.env() {
+			setEnv(cmd, k, v)
+		}
+	}
 	loadedLibraryPath, err := mlx.LoadedLibraryPath()
 	if err != nil {
-		return nil, fmt.Errorf("unable to determine loaded MLX library path: %w", err)
+		return fmt.Errorf("unable to determine loaded MLX library path: %w", err)
 	}
 
 	// Keep Metal weights resident between requests until MLX fixes idle eviction.
@@ -551,24 +732,24 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return nil, errors.New("mlx runner client is closed")
+		return errors.New("mlx runner client is closed")
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, fmt.Errorf("create mlx runner control pipe: %w", err)
+		return fmt.Errorf("create mlx runner control pipe: %w", err)
 	}
 
 	c.status = status
 	slog.Info("starting mlx runner subprocess", "model", c.modelName, "port", c.port)
 	if err := cmd.Start(); err != nil {
 		stdin.Close()
-		return nil, fmt.Errorf("failed to start mlx runner: %w", err)
+		return fmt.Errorf("failed to start mlx runner: %w", err)
 	}
 	if err := llm.AddRunnerToJob(cmd.Process.Pid); err != nil {
 		stdin.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return nil, fmt.Errorf("assign mlx runner to runner job: %w", err)
+		return fmt.Errorf("assign mlx runner to runner job: %w", err)
 	}
 	c.cmd = cmd
 	c.stdin = stdin
@@ -579,7 +760,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 		close(c.done)
 	}()
 
-	return nil, nil
+	return nil
 }
 
 // ModelPath implements llm.LlamaServer.
@@ -620,6 +801,12 @@ func (c *Client) EmbeddingDimensions() []int {
 
 // Ping implements llm.LlamaServer.
 func (c *Client) Ping(ctx context.Context) error {
+	for _, follower := range c.followers {
+		if follower.HasExited() {
+			// The other ranks would wait on it forever.
+			return fmt.Errorf("mlx runner rank %d exited", follower.rank.index)
+		}
+	}
 	reqURL := fmt.Sprintf("http://127.0.0.1:%d/v1/status", c.port)
 	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
 	if err != nil {
@@ -678,6 +865,22 @@ func (c *Client) Tokenize(ctx context.Context, content string) ([]int, error) {
 }
 
 func (c *Client) currentMemory() uint64 {
+	memory := c.ownMemory()
+	for _, follower := range c.followers {
+		memory += follower.ownMemory()
+	}
+	return memory
+}
+
+// ownMemory is this runner's memory, without a split's other ranks. A runner
+// whose process has exited holds none, though the scheduler lists it until it
+// expires.
+func (c *Client) ownMemory() uint64 {
+	select {
+	case <-c.done:
+		return 0
+	default:
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	c.Ping(ctx) //nolint:errcheck
@@ -690,12 +893,34 @@ func (c *Client) MemorySize() (total, vram uint64) {
 	return mem, mem
 }
 
-// VRAMByGPU implements llm.LlamaServer.
+// VRAMByGPU implements llm.LlamaServer: the memory of the runners, a split's
+// ranks included, that compute on GPU id.
 func (c *Client) VRAMByGPU(id ml.DeviceID) uint64 {
-	return c.currentMemory()
+	if c.gpu == nil {
+		return c.currentMemory()
+	}
+	var memory uint64
+	for _, runner := range slices.Concat([]*Client{c}, c.followers) {
+		if runner.gpu != nil && *runner.gpu == id {
+			memory += runner.ownMemory()
+		}
+	}
+	return memory
 }
 
 var _ llm.LlamaServer = (*Client)(nil)
+
+// setRunnerDevice exposes only the CUDA GPU a runner uses. MLX computes on one
+// device, and a runner that sees others can switch the thread's current device
+// away from the one that owns its buffers.
+func setRunnerDevice(cmd *exec.Cmd, gpus []ml.DeviceInfo) {
+	if len(gpus) != 1 || gpus[0].Library != "CUDA" {
+		return
+	}
+	for k, v := range ml.GetDevicesEnv(gpus) {
+		setEnv(cmd, k, v)
+	}
+}
 
 // setEnv sets or replaces an environment variable in cmd.Env.
 func setEnv(cmd *exec.Cmd, key, value string) {

@@ -89,6 +89,12 @@ func (c *depthController) limit() int {
 	return limit
 }
 
+// roundsToProbe is how many rounds, this one included, the controller keeps
+// its current depth before its next probe, if nothing it observes moves it.
+func (c *depthController) roundsToProbe() int {
+	return max(1, c.probeInterval-c.probeSince)
+}
+
 // next selects the best measured throughput and periodically probes a deeper
 // draft. A parked block selector can probe all positions with one draft forward.
 func (c *depthController) next() int {

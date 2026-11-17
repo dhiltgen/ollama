@@ -143,6 +143,26 @@ func TestNestedMTPPaths(t *testing.T) {
 	}
 }
 
+func TestResolveTensorPathLayout(t *testing.T) {
+	for _, tt := range []struct {
+		name, key string
+		want      tensorPathLayout
+	}{
+		{"nested", "language_model.backbone.embeddings.weight", tensorPathLayout{"language_model.", "backbone."}},
+		{"bare", "backbone.embeddings.weight", tensorPathLayout{"", "backbone."}},
+		{"inner model", "model.backbone.embeddings.weight", tensorPathLayout{"", "model.backbone."}},
+		// A split's middle ranks hold no embedding, only the final norm.
+		{"norm only", "model.language_model.backbone.norm_f.weight", tensorPathLayout{"model.language_model.", "backbone."}},
+		{"neither", "language_model.backbone.layers.0.norm.weight", tensorPathLayout{"language_model.", "backbone."}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := resolveTensorPathLayout(map[string]*mlx.Array{tt.key: {}}); got != tt.want {
+				t.Fatalf("resolveTensorPathLayout = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestParseConfigRejectsBadPattern(t *testing.T) {
 	_, err := parseConfig([]byte(`{
 		"hidden_size": 4,

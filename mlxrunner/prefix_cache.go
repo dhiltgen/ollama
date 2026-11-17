@@ -51,6 +51,10 @@ type prefixCache struct {
 	limitBytes    int64  // zero uses the default snapshot budget
 	pagedOutBytes int64  // total bytes in paged-out snapshots across the trie
 	epoch         uint64 // a new session invalidates idle write-behind work
+	// ranks, when set, are this cache's counterparts on a split's other
+	// ranks. Their tries must match, but each rank's snapshots hold only its
+	// own layers, so snapshot sizes and restorable offsets differ by rank.
+	ranks cacheRanks
 
 	// draftLookahead is how far the draft caches' entries reference past
 	// their own slot; trie keys pack each token with its look-ahead (see key).
@@ -142,10 +146,18 @@ func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, p
 	}
 	var source *prefixCache
 	var shared []*trieNode
-	for _, peer := range peers {
-		path, end := peer.sharedPrefix(keys, min(maxReuse, len(keys)), items, plan)
-		if end > prefix {
-			source, shared, prefix = peer, path, end
+	paths, ends := make([][]*trieNode, len(peers)), make([]int, len(peers))
+	for i, peer := range peers {
+		paths[i], ends[i] = peer.sharedPrefix(keys, min(maxReuse, len(keys)), items, plan)
+	}
+	if c.ranks != nil && len(peers) > 0 {
+		// Whether an edge holds every snapshot depends on a rank's own layers,
+		// so a split borrows only what every rank holds.
+		ends = c.ranks.least(ends)
+	}
+	for i, peer := range peers {
+		if ends[i] > prefix {
+			source, shared, prefix = peer, paths[i], ends[i]
 		}
 	}
 	if source != nil {
@@ -394,16 +406,32 @@ func (c *prefixCache) restoreSnapshots(path []*trieNode, matched, ancestorOffset
 	return count
 }
 
+// alignCaches brings every cache to the least offset, over a split's ranks
+// too, and returns it. A cache that cannot rewind frees them all.
 func (c *prefixCache) alignCaches() int {
 	offset := c.minCacheOffset()
-	for _, kv := range c.caches {
-		if kv != nil && kv.Offset() != offset && !kv.Restore(nil, offset) {
-			slog.Warn("failed to restore cache, freeing all caches", "offset", offset)
-			c.freeAll()
-			return 0
+	for {
+		if c.ranks != nil {
+			offset, _ = c.ranks.offsets(offset)
 		}
+		for _, kv := range c.caches {
+			if kv != nil && kv.Offset() != offset && !kv.Restore(nil, offset) {
+				slog.Warn("failed to restore cache, freeing all caches", "offset", offset)
+				c.freeAll()
+				break
+			}
+		}
+		held := c.minCacheOffset()
+		if c.ranks == nil {
+			return held
+		}
+		if least, _ := c.ranks.offsets(held); least == offset {
+			return offset
+		}
+		// A rank fell short, its restore having freed its caches: every rank
+		// starts over from empty.
+		offset = 0
 	}
-	return offset
 }
 
 // schedulePrefillSnapshots schedules every cache to capture snapshots as the
@@ -616,6 +644,11 @@ func (c *prefixCache) compactPath() {
 // rest exactly at its end.
 func (c *prefixCache) pageOut(node *trieNode) {
 	if hasAllSnapshots(node, c.caches) {
+		// Whether a node keeps every snapshot depends on a rank's cache kinds,
+		// so a split's ranks still all take part in the eviction exchange.
+		if c.ranks != nil {
+			c.enforceEvictionPolicy()
+		}
 		return
 	}
 	snaps := make([]cache.Snapshot, len(c.caches))
@@ -709,6 +742,13 @@ func (s *cacheSession) close() {
 	})
 
 	offset := s.cache.minCacheOffset()
+	if ranks := s.cache.ranks; ranks != nil {
+		// Every rank decides below whether to page out, which leads into the
+		// eviction exchange, so they must agree on the offset.
+		if least, most := ranks.offsets(offset); least != most {
+			panic(fmt.Sprintf("split ranks' caches diverged: offsets %d to %d at close", least, most))
+		}
+	}
 	if offset <= 0 {
 		return
 	}
@@ -909,11 +949,7 @@ func (c *prefixCache) enforceEvictionPolicy() {
 	if limit == 0 {
 		limit = maxPagedOutBytes
 	}
-	if c.pagedOutBytes <= limit {
-		return
-	}
-
-	for c.pagedOutBytes > limit {
+	for c.ranks != nil || c.pagedOutBytes > limit {
 		// Evicting the frontier's parent merges the frontier into it, so
 		// resolve the frontier again after every eviction.
 		frontier := c.activePath[len(c.activePath)-1]
@@ -932,6 +968,18 @@ func (c *prefixCache) enforceEvictionPolicy() {
 			}
 			return true
 		})
+		if c.ranks != nil {
+			// A split weighs every rank's bytes and evicts the leader's pick
+			// everywhere: the ordering above reads sizes and times that differ
+			// by rank.
+			paged, id := c.ranks.evict(c.pagedOutBytes, pathID(best))
+			if paged <= limit {
+				break
+			}
+			if best = nodeByPathID(c.root, id); best == nil && id != 0 {
+				panic(fmt.Sprintf("split ranks' prefix caches diverged: no node %x to evict", id))
+			}
+		}
 		if best == nil {
 			break
 		}

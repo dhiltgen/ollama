@@ -42,6 +42,10 @@ type LlmRequest struct {
 	// evict-all-and-retry. Prevents infinite retry on persistent load failures.
 	oomRetryAttempted bool
 
+	// gpusRead is true when the GPUs offered to the load were just read from
+	// the devices rather than estimated from the last reading.
+	gpusRead bool
+
 	// numCtxAuto is true when NumCtx came from Ollama's automatic VRAM-tier
 	// default rather than explicit request, model, or environment config.
 	numCtxAuto bool
@@ -78,6 +82,17 @@ type Scheduler struct {
 	getGpuFn        func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
 	getSystemInfoFn func() ml.SystemInfo
 	waitForRecovery time.Duration
+
+	// gpuBase is what each GPU had free at a reading of the devices plus what
+	// the loaded runners held then: its free memory once none of ours is
+	// loaded. Nil until the first reading. gpuSuspect marks it as possibly
+	// too high, after a load failed.
+	// runnerExited is when a runner last exited; for waitForRecovery after it
+	// a driver may still report that runner's memory as in use.
+	gpuMu        sync.Mutex
+	gpuBase      []ml.DeviceInfo
+	gpuSuspect   bool
+	runnerExited time.Time
 }
 
 // loadedModelsForName returns models still owned by loaded runners. The models
@@ -289,6 +304,9 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			}
 			logutil.Trace("processing incoming request", "model", pending.model.ModelPath)
 
+			// readGPUs is set once the estimate has said no: only a reading
+			// of the devices evicts a model or refuses a load.
+			readGPUs := false
 			for {
 				var runnerToExpire *runnerRef
 				pendingKey := schedulerModelKey(pending.model)
@@ -316,13 +334,14 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					runnerToExpire = s.findRunnerToUnload()
 				} else {
 					// Either no models are loaded or below envconfig.MaxRunners
-					// Get a refreshed GPU list
+					// Get the GPU list with its free memory
 					var gpus []ml.DeviceInfo
 					if pending.opts.NumGPU == 0 {
 						gpus = []ml.DeviceInfo{}
+						pending.gpusRead = true
 					} else {
 						logutil.Trace("refreshing GPU list", "model", pending.model.ModelPath)
-						gpus = s.getGpuFn(ctx, runnersSnapshot)
+						gpus, pending.gpusRead = s.freeGPUs(ctx, runnersSnapshot, readGPUs)
 					}
 					logutil.Trace("refreshing system information", "model", pending.model.ModelPath)
 					systemInfo := s.getSystemInfoFn()
@@ -331,7 +350,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 						if pending.opts.NumGPU == 0 {
 							// Need to get actual GPU list to set the correct default max models
 							logutil.Trace("refreshing GPU list", "model", pending.model.ModelPath)
-							g := s.getGpuFn(ctx, runnersSnapshot)
+							g, _ := s.freeGPUs(ctx, runnersSnapshot, false)
 							maxRunners = uint(defaultModelsPerGPU * max(len(g), 1))
 						} else {
 							maxRunners = uint(defaultModelsPerGPU * max(len(gpus), 1))
@@ -339,15 +358,12 @@ func (s *Scheduler) processPending(ctx context.Context) {
 						slog.Debug("updating default concurrency", "OLLAMA_MAX_LOADED_MODELS", maxRunners, "gpu_count", len(gpus))
 					}
 
-					// Update free memory from currently loaded models
-					logutil.Trace("updating free space", "gpu_count", len(gpus), "model", pending.model.ModelPath)
-					s.updateFreeSpace(gpus)
-
 					if loadedCount == 0 {
 						// No models loaded. Load the model but prefer the best fit.
 						slog.Debug("loading first model", "model", pending.model.ModelPath)
 						if s.loadFn(pending, systemInfo, gpus, false) {
 							slog.Debug("first model load requested retry", "model", pending.model.ModelPath)
+							readGPUs = true
 							continue
 						}
 						break
@@ -373,6 +389,15 @@ func (s *Scheduler) processPending(ctx context.Context) {
 						}
 						continue
 					}
+
+					if !pending.gpusRead {
+						slog.Debug("new model does not fit the estimate, reading the GPUs")
+						readGPUs = true
+						continue
+					}
+					// What the evicted model held is credited, not read back
+					// from a driver that may be slow to report it.
+					readGPUs = false
 
 					runnerToExpire = s.findRunnerToUnload()
 				}
@@ -496,6 +521,7 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				// convergence.
 				slog.Debug("orphaned runner shutting down", "orphan", runner, "loaded", runnerToUnload)
 				runner.unload()
+				s.runnerGone()
 				s.loadedMu.Unlock()
 				runner.refMu.Unlock()
 			} else {
@@ -506,10 +532,12 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				}
 				finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
 				runner.unload()
+				s.runnerGone()
 				delete(s.loaded, runner.modelKey)
 				s.loadedMu.Unlock()
 				slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
 				<-finished
+				s.runnerGone()
 				runner.refMu.Unlock()
 				slog.Debug("sending an unloaded event", "runner", runner)
 				s.unloadedCh <- struct{}{}
@@ -668,6 +696,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	}
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
+	if errors.Is(err, mlxrunner.ErrDoesNotFit) && !req.gpusRead {
+		// Refuse only on a reading of the devices
+		return true
+	}
 	if err != nil {
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
 			if !requireFull {
@@ -684,6 +716,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
 		s.activeLoading.Close()
 		s.activeLoading = nil
+		s.rereadGPUs()
 
 		s.loadedMu.Lock()
 		loadedCount := len(s.loaded)
@@ -773,6 +806,7 @@ iGPUScan:
 		oldRunner.refMu.Lock()
 		oldRunner.unload()
 		oldRunner.refMu.Unlock()
+		s.runnerGone()
 	}
 	s.activeLoading = nil
 	s.loaded[runner.modelKey] = runner
@@ -783,6 +817,7 @@ iGPUScan:
 		defer runner.refMu.Unlock()
 		if err = llama.WaitUntilRunning(req.ctx); err != nil {
 			slog.Error("error loading llama server", "error", err)
+			s.rereadGPUs()
 			req.errCh <- err
 			slog.Debug("triggering expiration for failed load", "runner", runner)
 			s.expiredCh <- runner
@@ -1329,11 +1364,108 @@ func runnerUsesMmap(r *runnerRef) bool {
 	return *r.Options.UseMMap
 }
 
-func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
-	if len(allGpus) == 0 {
-		return
+// freeGPUs returns the GPUs with the memory a new load can use, and whether the
+// devices were read for it. While a runner holds GPU memory, or one has just
+// exited, free memory is worked out from the last reading and what the loaded
+// runners hold now: the load waits on no device query, and a runner that has
+// exited is credited at once, however slow the driver is to report it. The
+// devices are read when nothing has held them for a while, since another
+// program's use of them is then unknown, after a failed load, and when read is
+// set.
+func (s *Scheduler) freeGPUs(ctx context.Context, runners []ml.FilteredRunnerDiscovery, read bool) ([]ml.DeviceInfo, bool) {
+	for {
+		s.gpuMu.Lock()
+		base, suspect := s.gpuBase, s.gpuSuspect
+		settling := time.Since(s.runnerExited) < s.waitForRecovery
+		s.gpuMu.Unlock()
+
+		if !read && !suspect && base != nil {
+			if expect, holding := freeAfter(base, s.usedByGPU(base)); holding || settling {
+				for _, gpu := range expect {
+					slog.Debug("estimated VRAM from the last reading", "gpu", gpu.ID, "library", gpu.Library, "total", format.HumanBytes2(gpu.TotalMemory), "available", format.HumanBytes2(gpu.FreeMemory))
+				}
+				return expect, false
+			}
+		}
+
+		gpus := s.getGpuFn(ctx, runners)
+		if len(gpus) > 0 && gpus[0].Library == "Metal" {
+			// Metal's free memory is never refreshed, so no query waits on it
+			s.updateFreeSpace(gpus)
+			return gpus, true
+		}
+		reading := slices.Clone(gpus)
+		used := s.updateFreeSpace(gpus)
+		// The driver may still count a runner that just exited, even one that
+		// exited during the query. Until it shows what the arithmetic expects,
+		// or the wait for it is over, a reading decides nothing.
+		s.gpuMu.Lock()
+		settling = time.Since(s.runnerExited) < s.waitForRecovery
+		s.gpuMu.Unlock()
+		if expect, _ := freeAfter(base, used); settling && showsLess(gpus, expect) {
+			select {
+			case <-ctx.Done():
+				// Cut short: the reading answers the caller and is not kept
+				return gpus, true
+			case <-time.After(250 * time.Millisecond):
+				read = true
+				continue
+			}
+		}
+		for i := range reading {
+			reading[i].FreeMemory = min(reading[i].TotalMemory, reading[i].FreeMemory+used[reading[i].DeviceID])
+		}
+		s.gpuMu.Lock()
+		s.gpuBase, s.gpuSuspect = reading, false
+		s.gpuMu.Unlock()
+		return gpus, true
 	}
-	predMap := map[ml.DeviceID]uint64{} // Sum up the total predicted usage per GPU for all runners
+}
+
+// freeAfter is what the arithmetic says each GPU has free: base less what the
+// loaded runners hold. It also reports whether any runner holds GPU memory.
+func freeAfter(base []ml.DeviceInfo, used map[ml.DeviceID]uint64) (free []ml.DeviceInfo, holding bool) {
+	free = slices.Clone(base)
+	for i := range free {
+		held := used[free[i].DeviceID]
+		holding = holding || held > 0
+		free[i].FreeMemory -= min(free[i].FreeMemory, held)
+	}
+	return free, holding
+}
+
+// showsLess reports whether a reading has less free on some GPU than expect.
+func showsLess(reading, expect []ml.DeviceInfo) bool {
+	for _, want := range expect {
+		for _, got := range reading {
+			if got.DeviceID == want.DeviceID && got.FreeMemory < want.FreeMemory {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rereadGPUs makes the next load read the devices: a load that failed may have
+// been admitted on memory another process has since taken. Its runner's
+// memory may take a moment to return, like any that exits.
+func (s *Scheduler) rereadGPUs() {
+	s.gpuMu.Lock()
+	s.gpuSuspect = true
+	s.runnerExited = time.Now()
+	s.gpuMu.Unlock()
+}
+
+// runnerGone notes that a runner has just exited.
+func (s *Scheduler) runnerGone() {
+	s.gpuMu.Lock()
+	s.runnerExited = time.Now()
+	s.gpuMu.Unlock()
+}
+
+// usedByGPU sums what the loaded runners hold on each GPU.
+func (s *Scheduler) usedByGPU(allGpus []ml.DeviceInfo) map[ml.DeviceID]uint64 {
+	predMap := map[ml.DeviceID]uint64{}
 	s.loadedMu.Lock()
 	runners := make([]*runnerRef, 0, len(s.loaded))
 	for _, r := range s.loaded {
@@ -1351,6 +1483,16 @@ func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
 		}
 		r.refMu.Unlock()
 	}
+	return predMap
+}
+
+// updateFreeSpace lowers each GPU's free memory to what the loaded runners
+// leave of it, and returns what they hold.
+func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) map[ml.DeviceID]uint64 {
+	if len(allGpus) == 0 {
+		return nil
+	}
+	predMap := s.usedByGPU(allGpus) // Sum up the total predicted usage per GPU for all runners
 
 	// Now that we've summed up all the GPU usage predictions across all the loaded runners, update the gpu list
 	for i := range allGpus {
@@ -1369,6 +1511,7 @@ func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
 			slog.Info("updated VRAM based on existing loaded models", "gpu", allGpus[i].ID, "library", allGpus[i].Library, "total", format.HumanBytes2(allGpus[i].TotalMemory), "available", format.HumanBytes2(allGpus[i].FreeMemory))
 		}
 	}
+	return predMap
 }
 
 // TODO consolidate sched_types.go

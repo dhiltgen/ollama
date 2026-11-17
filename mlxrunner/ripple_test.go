@@ -500,9 +500,9 @@ func (d *rippleDFlash2Observer) Forward(b *batch.Batch, targets, drafts []cache.
 	return d.BlockSelector.Forward(b, targets, drafts)
 }
 
-func (d *rippleDFlash2Observer) Select(hidden, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array)) (*mlx.Array, *mlx.Array, *mlx.Array) {
+func (d *rippleDFlash2Observer) Select(hidden, ids, unary, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array)) (*mlx.Array, *mlx.Array, *mlx.Array) {
 	d.selections++
-	return d.BlockSelector.Select(hidden, logits, anchor, choose)
+	return d.BlockSelector.Select(hidden, ids, unary, anchor, choose)
 }
 
 func loadRippleDFlash2Runner(t *testing.T, name string) (*Runner, *rippleDFlash2Observer) {

@@ -868,7 +868,7 @@ func TestDecodeKVDraftFailedRound(t *testing.T) {
 		spec := r.spec.open(req, nil)
 		pinDraftLimit(spec, 3)
 		p := r.newPrefill(session, spec, r.openMedia(req))
-		if ready, err := p.step(context.Background()); err != nil || !ready {
+		if ready, err := p.step(); err != nil || !ready {
 			t.Fatalf("prefill: ready %t, err %v", ready, err)
 		}
 		engine, grammar := testDigitGrammar(t, `{"type":"string"}`)
@@ -887,7 +887,7 @@ func TestDecodeKVDraftFailedRound(t *testing.T) {
 		spec = r.spec.open(req, nil)
 		pinDraftLimit(spec, 3)
 		p = r.newPrefill(session, spec, r.openMedia(req))
-		if ready, err := p.step(context.Background()); err != nil || !ready {
+		if ready, err := p.step(); err != nil || !ready {
 			t.Fatalf("retry prefill %t %v", ready, err)
 		}
 		r.Sampler.Add(pipelineSlot, sampler.Options{}, nil)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,6 +33,9 @@ func Execute(args []string) error {
 		port        int
 		contextHint int
 		parentPipe  bool
+		backend     string
+		kind        string
+		control     string
 	)
 
 	flagSet := flag.NewFlagSet("mlxrunner", flag.ExitOnError)
@@ -39,6 +43,9 @@ func Execute(args []string) error {
 	flagSet.IntVar(&port, "port", 0, "Port to listen on")
 	flagSet.IntVar(&contextHint, "ctx-size", 0, "Context size for automatic parallelism estimation")
 	flagSet.BoolVar(&parentPipe, "parent-pipe", false, "Stop when the parent closes stdin")
+	flagSet.StringVar(&backend, "distributed", "", "Run one rank of a split with this MLX distributed backend")
+	flagSet.StringVar(&kind, "split", string(splitLayer), "How the split cuts the model: layer or tensor")
+	flagSet.StringVar(&control, "split-control", "", "Address the split's leader sends its rounds from")
 	_ = flagSet.Bool("verbose", false, "Enable debug logging")
 	flagSet.Parse(args)
 	runnerCtx, cancelRunner := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -52,14 +59,16 @@ func Execute(args []string) error {
 		}()
 	}
 
-	if err := run(runnerCtx, modelName, port, contextHint); err != nil {
+	if err := run(runnerCtx, modelName, port, contextHint, backend, kind, control); err != nil {
 		return err
 	}
 	slog.Info("MLX runner stopped")
 	return finishProcess()
 }
 
-func run(runnerCtx context.Context, modelName string, port, contextHint int) error {
+func run(runnerCtx context.Context, modelName string, port, contextHint int, backend, kind, control string) error {
+	var group *mlx.DistributedGroup
+	var controlListener net.Listener
 	worker, err := mlxthread.Start("mlxrunner", func() error {
 		if err := mlx.CheckInit(); err != nil {
 			return fmt.Errorf("MLX not available: %w", err)
@@ -77,12 +86,39 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "cpu")
 		}
 
+		if backend != "" {
+			if !mlx.GPUIsAvailable() {
+				return errors.New("a split requires a GPU")
+			}
+			if k := splitKind(kind); k != splitLayer && k != splitTensor {
+				return fmt.Errorf("unknown split %q", kind)
+			}
+			var err error
+			if group, err = mlx.InitDistributed(backend); err != nil {
+				return err
+			}
+			slog.Info("MLX distributed group initialized", "backend", backend, "rank", group.Rank(), "size", group.Size())
+			if control == "" {
+				return errors.New("a split requires --split-control")
+			}
+			if group.Rank() == group.Size()-1 {
+				if controlListener, err = listenControl(control); err != nil {
+					return fmt.Errorf("listen for split ranks: %w", err)
+				}
+			}
+		}
+
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 	defer worker.Stop(context.Background(), func() {
+		if group != nil {
+			// Finish the collectives still queued, which every rank queued alike.
+			mlx.DefaultStream().Synchronize()
+		}
+		group.Close()
 		// MLX requires stream cleanup on the owning thread before it exits.
 		slog.Debug("clearing MLX streams")
 		mlx.ClearStreams()
@@ -94,6 +130,8 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 		parallel:        int(envconfig.NumParallel()),
 		Requests:        make(chan queuedRequest),
 		mlxThread:       worker,
+		distributed:     group,
+		splitKind:       splitKind(kind),
 	}
 
 	if err := worker.Do(runnerCtx, func() error {
@@ -102,6 +140,12 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 		return err
 	}
 	defer worker.Do(context.Background(), func() error { runner.Close(); return nil })
+	if group != nil {
+		if err := runner.connectControl(controlListener, control); err != nil {
+			return err
+		}
+		defer runner.control.close()
+	}
 
 	readMemory := func() (uint64, error) {
 		return uint64(mlx.ActiveMemory() + mlx.CacheMemory()), nil
@@ -121,7 +165,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 	)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/score", runner.scoreHandler)
+	mux.HandleFunc("POST /v1/score", runner.leaderOnly(runner.scoreHandler))
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
 		resp := statusResponse{
 			Status:        0,
@@ -157,7 +201,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 	})
 
 	admission := make(chan struct{}, runner.parallel+int(envconfig.MaxQueue()))
-	mux.HandleFunc("POST /v1/completions", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /v1/completions", runner.leaderOnly(func(w http.ResponseWriter, r *http.Request) {
 		if runner.Sampler == nil {
 			http.Error(w, "this model does not support text generation", http.StatusBadRequest)
 			return
@@ -177,20 +221,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			return
 		}
 
-		request.SamplerOpts = sample.Options{
-			Temperature:      request.Options.Temperature,
-			TopP:             request.Options.TopP,
-			MinP:             request.Options.MinP,
-			TopK:             request.Options.TopK,
-			RepeatLastN:      request.Options.RepeatLastN,
-			RepeatPenalty:    request.Options.RepeatPenalty,
-			PresencePenalty:  request.Options.PresencePenalty,
-			FrequencyPenalty: request.Options.FrequencyPenalty,
-			Seed:             request.Options.Seed,
-			UseSeed:          request.Options.Seed >= 0,
-			Logprobs:         request.Logprobs,
-			TopLogprobs:      request.TopLogprobs,
-		}
+		request.SamplerOpts = samplerOptions(request.CompletionRequest)
 
 		if err := runner.Prepare(&request); err != nil {
 			var statusErr api.StatusError
@@ -236,7 +267,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 				}
 			}
 		}
-	})
+	}))
 
 	mux.HandleFunc("POST /v1/tokenize", func(w http.ResponseWriter, r *http.Request) {
 		if runner.Tokenizer == nil {
@@ -275,8 +306,8 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 		}
 	})
 
-	mux.HandleFunc("POST /v1/embeddings", runner.handleEmbed)
-	mux.HandleFunc("POST /v1/audio/speech", runner.speechHandler)
+	mux.HandleFunc("POST /v1/embeddings", runner.leaderOnly(runner.handleEmbed))
+	mux.HandleFunc("POST /v1/audio/speech", runner.unsplitOnly(runner.speechHandler))
 
 	for source, target := range map[string]string{
 		"GET /health":      "/v1/status",
@@ -289,7 +320,11 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 	// This runner owns scheduling, so its local process stop ends the round
 	// stream. A split follower instead runs until its leader ends that stream
 	// and passes nil for the local stop channel.
-	return runner.Run(context.WithoutCancel(runnerCtx), runnerCtx.Done(), "127.0.0.1", strconv.Itoa(port), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	stop := runnerCtx.Done()
+	if runner.follows() {
+		stop = nil
+	}
+	return runner.Run(context.WithoutCancel(runnerCtx), stop, "127.0.0.1", strconv.Itoa(port), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		recorder := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
 		t := time.Now()
@@ -307,6 +342,24 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 
 		slog.Log(r.Context(), level, "ServeHTTP", "method", r.Method, "path", r.URL.Path, "took", time.Since(t), "status", recorder.Status())
 	}))
+}
+
+// samplerOptions is how a completion samples.
+func samplerOptions(request CompletionRequest) sample.Options {
+	return sample.Options{
+		Temperature:      request.Options.Temperature,
+		TopP:             request.Options.TopP,
+		MinP:             request.Options.MinP,
+		TopK:             request.Options.TopK,
+		RepeatLastN:      request.Options.RepeatLastN,
+		RepeatPenalty:    request.Options.RepeatPenalty,
+		PresencePenalty:  request.Options.PresencePenalty,
+		FrequencyPenalty: request.Options.FrequencyPenalty,
+		Seed:             request.Options.Seed,
+		UseSeed:          request.Options.Seed >= 0,
+		Logprobs:         request.Logprobs,
+		TopLogprobs:      request.TopLogprobs,
+	}
 }
 
 type statusRecorder struct {

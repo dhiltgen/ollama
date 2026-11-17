@@ -183,20 +183,6 @@ func TestApplyLinuxROCmRefinement(t *testing.T) {
 	}
 }
 
-func TestSameRefreshDeviceMatchesROCmByPCI(t *testing.T) {
-	updated := ml.DeviceInfo{
-		DeviceID: ml.DeviceID{ID: "0", Library: "ROCm"},
-		PCIID:    "0000:c3:00.0",
-	}
-	existing := ml.DeviceInfo{
-		DeviceID: ml.DeviceID{ID: "1", Library: "ROCm"},
-		PCIID:    "0000:C3:00.0",
-	}
-	if !sameRefreshDevice(updated, existing) {
-		t.Fatal("sameRefreshDevice did not match remapped ROCm device by PCI ID")
-	}
-}
-
 func TestFilterUnsupportedROCmDevicesRespectsHSAOverride(t *testing.T) {
 	t.Setenv("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
 

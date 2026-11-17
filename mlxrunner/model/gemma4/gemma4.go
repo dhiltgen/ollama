@@ -5,26 +5,27 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/model/placement"
 	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
 func init() {
-	model.Register("Gemma4ForCausalLM", newModel)
-	model.Register("Gemma4ForConditionalGeneration", newModel)
-	model.Register("Gemma4UnifiedForCausalLM", newModel)
-	model.Register("Gemma4UnifiedForConditionalGeneration", newModel)
-	model.Register("gemma4_unified", newModel)
-	model.RegisterDraft("Gemma4AssistantForCausalLM", newAssistantModel)
-	model.RegisterDraft("Gemma4UnifiedAssistantForCausalLM", newAssistantModel)
-	model.RegisterDraft("gemma4_assistant", newAssistantModel)
-	model.RegisterDraft("gemma4_unified_assistant", newAssistantModel)
+	for _, arch := range []string{"Gemma4ForCausalLM", "Gemma4ForConditionalGeneration", "Gemma4UnifiedForCausalLM", "Gemma4UnifiedForConditionalGeneration", "gemma4_unified"} {
+		model.Register(arch, newModel)
+		placement.RegisterLayerSplit(arch, true)
+		placement.RegisterTensorSplit(arch, tensorDivides)
+	}
+	for _, arch := range []string{"Gemma4AssistantForCausalLM", "Gemma4UnifiedAssistantForCausalLM", "gemma4_assistant", "gemma4_unified_assistant"} {
+		model.RegisterDraft(arch, newAssistantModel)
+	}
 }
 
 // Compile-time interface checks.
@@ -440,14 +441,21 @@ type DecoderLayer struct {
 	LayerIdx     int32
 	KVShareDonor int32 // -1 if not shared, else index of donor layer
 	IsDonor      bool  // true if this layer's KV is shared by later layers
+
+	split *model.Split
 }
 
 // Model is the Gemma 4 model (text + optional vision).
 type Model struct {
+	model.Splittable
+
 	EmbedTokens nn.EmbeddingLayer
 	Layers      []*DecoderLayer
 	Norm        *nn.RMSNorm
 	LMHead      nn.LinearLayer
+	// HeadShare is this rank's vocabulary share of the head when a tensor
+	// split shares it.
+	HeadShare nn.LinearLayer
 
 	// PLE model-level components (nil if no PLE).
 	EmbedTokensPerLayer nn.EmbeddingLayer
@@ -482,7 +490,9 @@ type Model struct {
 	auxHiddenLayers   []int
 }
 
-func parseTextConfig(configData []byte) (TextConfig, error) {
+// decodeTextConfig reads the text config as written, at the top level or
+// nested under text_config.
+func decodeTextConfig(configData []byte) (TextConfig, error) {
 	var cfg TextConfig
 	if err := json.Unmarshal(configData, &cfg); err != nil {
 		return TextConfig{}, fmt.Errorf("parse config: %w", err)
@@ -497,6 +507,14 @@ func parseTextConfig(configData []byte) (TextConfig, error) {
 
 	if wrapped.TextConfig != nil {
 		cfg = *wrapped.TextConfig
+	}
+	return cfg, nil
+}
+
+func parseTextConfig(configData []byte) (TextConfig, error) {
+	cfg, err := decodeTextConfig(configData)
+	if err != nil {
+		return TextConfig{}, err
 	}
 
 	// Apply defaults.
@@ -627,14 +645,18 @@ func (m *Model) EnableCompile() bool {
 }
 
 func resolveWeightPrefix(tensors map[string]*mlx.Array) string {
+	// A split rank may hold no embedding; every rank holds the final norm.
+	has := func(path string) bool {
+		return tensors[path+"embed_tokens.weight"] != nil || tensors[path+"norm.weight"] != nil
+	}
 	for _, prefix := range []string{"", "language_model.", "model.language_model."} {
-		if tensors[prefix+"embed_tokens.weight"] != nil {
+		if has(prefix) {
 			return prefix
 		}
 	}
 	// Also try with "model." before the layer path.
 	for _, prefix := range []string{"", "language_model.", "model.language_model."} {
-		if tensors[prefix+"model.embed_tokens.weight"] != nil {
+		if has(prefix + "model.") {
 			return prefix + "model."
 		}
 	}
@@ -768,6 +790,265 @@ func newModel(root *model.Root) (model.Model, error) {
 	return m, nil
 }
 
+// loadLayer builds decoder layer i, named under layerPrefix, from tensors.
+func (m *Model) loadLayer(tensors map[string]*mlx.Array, linears model.LinearFactory, layerPrefix string, i int32) (*DecoderLayer, error) {
+	isSliding := isLayerSliding(i, m.TextConfig)
+
+	donor, isShared := m.KVShareMap[i]
+	if !isShared {
+		donor = -1
+	}
+
+	layer := &DecoderLayer{
+		LayerIdx:     i,
+		IsSliding:    isSliding,
+		KVShareDonor: donor,
+		IsDonor:      m.KVDonors[i],
+		Attention:    &Attention{},
+		MLP:          &MLP{},
+	}
+
+	// Norms.
+	if w := tensors[layerPrefix+".input_layernorm.weight"]; w != nil {
+		layer.InputNorm = nn.NewRMSNorm(w, m.RMSNormEps)
+	}
+	if w := tensors[layerPrefix+".post_attention_layernorm.weight"]; w != nil {
+		layer.PostAttnNorm = nn.NewRMSNorm(w, m.RMSNormEps)
+	}
+	if w := tensors[layerPrefix+".pre_feedforward_layernorm.weight"]; w != nil {
+		layer.PreFFNorm = nn.NewRMSNorm(w, m.RMSNormEps)
+	}
+	if w := tensors[layerPrefix+".post_feedforward_layernorm.weight"]; w != nil {
+		layer.PostFFNorm = nn.NewRMSNorm(w, m.RMSNormEps)
+	}
+
+	// Attention projections.
+	layer.Attention.QProj = linears.Make(layerPrefix + ".self_attn.q_proj")
+	layer.Attention.KProj = linears.Make(layerPrefix + ".self_attn.k_proj")
+	layer.Attention.VProj = linears.Make(layerPrefix + ".self_attn.v_proj")
+	layer.Attention.OProj = linears.Make(layerPrefix + ".self_attn.o_proj")
+
+	if w := tensors[layerPrefix+".self_attn.q_norm.weight"]; w != nil {
+		layer.Attention.QNorm = nn.NewRMSNorm(w, m.RMSNormEps)
+	}
+	if w := tensors[layerPrefix+".self_attn.k_norm.weight"]; w != nil {
+		layer.Attention.KNorm = nn.NewRMSNorm(w, m.RMSNormEps)
+	}
+
+	// MLP.
+	layer.MLP.GateProj = linears.Make(layerPrefix + ".mlp.gate_proj")
+	layer.MLP.UpProj = linears.Make(layerPrefix + ".mlp.up_proj")
+	layer.MLP.DownProj = linears.Make(layerPrefix + ".mlp.down_proj")
+
+	// Layer scalar (all layers in new weights, was full-attention only in earlier releases).
+	if w := tensors[layerPrefix+".layer_scalar"]; w != nil {
+		layer.LayerScalar = w
+	}
+
+	// MoE components.
+	if m.EnableMoeBlock {
+		// Router.
+		routerProj := linears.Make(layerPrefix + ".router.proj")
+		// Raw safetensors uses ".router.scale"; runner.go remaps to "_scale".
+		routerScale := tensors[layerPrefix+".router.scale"]
+		if routerScale == nil {
+			routerScale = tensors[layerPrefix+".router_scale"]
+		}
+		if routerProj == nil || routerScale == nil {
+			return nil, fmt.Errorf("layer %d: missing router weights", i)
+		}
+		layer.Router = &Router{
+			Proj:  routerProj,
+			Scale: routerScale,
+		}
+
+		// MoE expert weights. Try pre-stacked (BF16 from HF) first,
+		// then per-expert (from quantized create path).
+		perExpertScale := tensors[layerPrefix+".router.per_expert_scale"]
+		if perExpertScale == nil {
+			perExpertScale = tensors[layerPrefix+".moe.per_expert_scale"]
+		}
+		if perExpertScale == nil {
+			return nil, fmt.Errorf("layer %d: missing MoE per_expert_scale", i)
+		}
+
+		moe := &MoEBlock{PerExpertScale: perExpertScale}
+
+		// Experts ship with gate+up fused into one pre-stacked tensor under
+		// a few different names: HF (.experts./.moe.) and the create
+		// pipeline (.moe.switch_mlp.), each with or without a ".weight"
+		// suffix. Resolve the gate_up projection once, then let
+		// loadFusedExperts decide quantized vs dense from its scales.
+		if gateUpKey, gateUp := firstTensorKey(tensors,
+			layerPrefix+".experts.gate_up_proj.weight", layerPrefix+".experts.gate_up_proj",
+			layerPrefix+".moe.gate_up_proj.weight", layerPrefix+".moe.gate_up_proj",
+			layerPrefix+".moe.switch_mlp.gate_up_proj.weight", layerPrefix+".moe.switch_mlp.gate_up_proj",
+		); gateUp != nil {
+			downKey := strings.Replace(gateUpKey, "gate_up_proj", "down_proj", 1)
+			down := tensors[downKey]
+			if down == nil {
+				return nil, fmt.Errorf("layer %d: missing MoE down_proj for fused gate_up_proj %q", i, gateUpKey)
+			}
+			m.loadFusedExperts(moe, tensors, gateUpKey, gateUp, downKey, down)
+		} else if gateW := firstNonNil(tensors,
+			layerPrefix+".experts.gate_proj", layerPrefix+".moe.gate_proj"); gateW != nil {
+			// Separate (non-fused) pre-stacked gate/up projections (older HF
+			// layout, dense only). Transpose for GatherMM.
+			moe.GateWeight = model.TransposeExpertWeightForGatherMM(gateW)
+			moe.UpWeight = model.TransposeExpertWeightForGatherMM(firstNonNil(tensors,
+				layerPrefix+".experts.up_proj", layerPrefix+".moe.up_proj"))
+			moe.DownWeight = model.TransposeExpertWeightForGatherMM(firstNonNil(tensors,
+				layerPrefix+".experts.down_proj", layerPrefix+".moe.down_proj"))
+			if moe.UpWeight == nil || moe.DownWeight == nil {
+				return nil, fmt.Errorf("layer %d: incomplete pre-stacked MoE weights", i)
+			}
+		} else {
+			// Per-expert tensors (from create path).
+			// Try separate gate_proj/up_proj first, then fused gate_up_proj.
+			gateStacked, upStacked, downStacked := collectExpertProjections(
+				tensors, m.TextConfig,
+				[]string{layerPrefix + ".experts", layerPrefix + ".moe.experts"},
+				m.NumExperts,
+			)
+
+			if gateStacked == nil && upStacked == nil {
+				// Try fused gate_up_proj format — split along axis 1 (out-dim).
+				// For quantized weights, also split scales and biases.
+				gateUpStacked := collectExpertProjection(tensors, m.TextConfig,
+					layerPrefix+".moe.experts", "gate_up_proj", m.NumExperts)
+				if gateUpStacked != nil {
+					dims := gateUpStacked.Weight.Dims()
+					if len(dims) >= 2 {
+						mid := int32(dims[1] / 2)
+						gateStacked = &stackedExpertResult{
+							Weight:    sliceAxis1(gateUpStacked.Weight, 0, mid),
+							Bits:      gateUpStacked.Bits,
+							GroupSize: gateUpStacked.GroupSize,
+							Mode:      gateUpStacked.Mode,
+						}
+						upStacked = &stackedExpertResult{
+							Weight:    sliceAxis1(gateUpStacked.Weight, mid, int32(dims[1])),
+							Bits:      gateUpStacked.Bits,
+							GroupSize: gateUpStacked.GroupSize,
+							Mode:      gateUpStacked.Mode,
+						}
+						if gateUpStacked.Scales != nil {
+							sDims := gateUpStacked.Scales.Dims()
+							sMid := int32(sDims[1] / 2)
+							gateStacked.Scales = sliceAxis1(gateUpStacked.Scales, 0, sMid)
+							upStacked.Scales = sliceAxis1(gateUpStacked.Scales, sMid, int32(sDims[1]))
+						}
+						if gateUpStacked.Biases != nil {
+							bDims := gateUpStacked.Biases.Dims()
+							bMid := int32(bDims[1] / 2)
+							gateStacked.Biases = sliceAxis1(gateUpStacked.Biases, 0, bMid)
+							upStacked.Biases = sliceAxis1(gateUpStacked.Biases, bMid, int32(bDims[1]))
+						}
+						gateStacked.GlobalScales = gateUpStacked.GlobalScales
+						upStacked.GlobalScales = gateUpStacked.GlobalScales
+					}
+				}
+			}
+
+			if gateStacked == nil || upStacked == nil || downStacked == nil {
+				return nil, fmt.Errorf("layer %d: missing MoE expert weights", i)
+			}
+			// Use GatherQMM if all projections have quantized weights.
+			if gateStacked.Scales != nil && upStacked.Scales != nil && downStacked.Scales != nil {
+				moe.GateWeightQ = gateStacked.Weight
+				moe.GateScales = gateStacked.Scales
+				moe.GateBiases = gateStacked.Biases
+				moe.GateGlobalScales = gateStacked.GlobalScales
+				moe.UpWeightQ = upStacked.Weight
+				moe.UpScales = upStacked.Scales
+				moe.UpBiases = upStacked.Biases
+				moe.UpGlobalScales = upStacked.GlobalScales
+				moe.DownWeightQ = downStacked.Weight
+				moe.DownScales = downStacked.Scales
+				moe.DownBiases = downStacked.Biases
+				moe.DownGlobalScales = downStacked.GlobalScales
+				moe.UseQuantized = true
+				moe.GateGroupSize = gateStacked.GroupSize
+				moe.GateBits = gateStacked.Bits
+				moe.UpGroupSize = upStacked.GroupSize
+				moe.UpBits = upStacked.Bits
+				moe.DownGroupSize = downStacked.GroupSize
+				moe.DownBits = downStacked.Bits
+				moe.QuantMode = gateStacked.Mode
+				moe.DownQuantMode = downStacked.Mode
+			} else {
+				// Unquantized: transpose for GatherMM (expects [experts, in, out]).
+				moe.GateWeight = model.TransposeExpertWeightForGatherMM(denseStackedExpertResult(gateStacked))
+				moe.UpWeight = model.TransposeExpertWeightForGatherMM(denseStackedExpertResult(upStacked))
+				moe.DownWeight = model.TransposeExpertWeightForGatherMM(denseStackedExpertResult(downStacked))
+			}
+		}
+		layer.MoE = moe
+
+		// Additional norms for MoE dual-path.
+		if w := tensors[layerPrefix+".post_feedforward_layernorm_1.weight"]; w != nil {
+			layer.PostFFNorm1 = nn.NewRMSNorm(w, m.RMSNormEps)
+		}
+		if w := tensors[layerPrefix+".post_feedforward_layernorm_2.weight"]; w != nil {
+			layer.PostFFNorm2 = nn.NewRMSNorm(w, m.RMSNormEps)
+		}
+		if w := tensors[layerPrefix+".pre_feedforward_layernorm_2.weight"]; w != nil {
+			layer.PreFFNorm2 = nn.NewRMSNorm(w, m.RMSNormEps)
+		}
+
+		if layer.PostFFNorm1 == nil || layer.PostFFNorm2 == nil || layer.PreFFNorm2 == nil {
+			return nil, fmt.Errorf("layer %d: missing MoE norm weights", i)
+		}
+	}
+
+	// PLE per-layer weights.
+	if m.HiddenSizePerLayer > 0 {
+		layer.PLE = &PLELayer{}
+		layer.PLE.InputGate = linears.Make(layerPrefix + ".per_layer_input_gate")
+		layer.PLE.Projection = linears.Make(layerPrefix + ".per_layer_projection")
+		if w := tensors[layerPrefix+".post_per_layer_input_norm.weight"]; w != nil {
+			layer.PLE.PostNorm = nn.NewRMSNorm(w, m.RMSNormEps)
+		}
+
+		if layer.PLE.InputGate == nil || layer.PLE.Projection == nil || layer.PLE.PostNorm == nil {
+			return nil, fmt.Errorf("layer %d: missing PLE weights", i)
+		}
+	}
+
+	// Validation.
+	if layer.InputNorm == nil {
+		return nil, fmt.Errorf("layer %d: missing input_layernorm", i)
+	}
+	if layer.PostAttnNorm == nil {
+		return nil, fmt.Errorf("layer %d: missing post_attention_layernorm", i)
+	}
+	if layer.PreFFNorm == nil {
+		return nil, fmt.Errorf("layer %d: missing pre_feedforward_layernorm", i)
+	}
+	if layer.PostFFNorm == nil {
+		return nil, fmt.Errorf("layer %d: missing post_feedforward_layernorm", i)
+	}
+	if layer.Attention.QProj == nil || layer.Attention.OProj == nil {
+		return nil, fmt.Errorf("layer %d: missing attention q/o projections", i)
+	}
+	if layer.Attention.KProj == nil {
+		return nil, fmt.Errorf("layer %d: missing attention k projection", i)
+	}
+	// VProj is nil for K=V full-attention layers (value_states = key_states).
+	useAltAttn := m.AttentionKEqV && !isSliding
+	if layer.Attention.VProj == nil && !useAltAttn {
+		return nil, fmt.Errorf("layer %d: missing attention v projection", i)
+	}
+	if layer.Attention.QNorm == nil || layer.Attention.KNorm == nil {
+		return nil, fmt.Errorf("layer %d: missing attention q/k norms", i)
+	}
+	if layer.MLP.GateProj == nil || layer.MLP.UpProj == nil || layer.MLP.DownProj == nil {
+		return nil, fmt.Errorf("layer %d: missing mlp projections", i)
+	}
+
+	return layer, nil
+}
+
 // LoadWeights receives all tensors loaded from the manifest and assigns them
 // to model fields.
 func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
@@ -777,10 +1058,11 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 
 	// Embeddings.
 	embedTokens := model.MakeEmbeddingLayer(tensors, prefix+"embed_tokens", m.QuantGroupSize, m.QuantBits, m.QuantMode, m.TensorQuant)
-	if embedTokens == nil {
+	if embedTokens == nil && m.Split.Embeds() {
 		return fmt.Errorf("missing embedding weight: %sembed_tokens.weight", prefix)
 	}
 	m.EmbedTokens = embedTokens
+	m.Split.LearnInput(embedTokens)
 
 	// Final norm.
 	normWeight := tensors[prefix+"norm.weight"]
@@ -789,14 +1071,23 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	}
 	m.Norm = nn.NewRMSNorm(normWeight, m.RMSNormEps)
 
-	// LM head.
-	if lmHead := linears.Make(prefix + "lm_head"); lmHead != nil {
-		m.LMHead = lmHead
-	} else if lmHead := linears.Make("lm_head"); lmHead != nil {
-		m.LMHead = lmHead
-	} else {
-		// Gemma 4 ties output projection to embeddings.
-		m.LMHead = m.EmbedTokens.AsLinear()
+	// LM head. Only a split's leader samples, so at most it holds the head whole.
+	if m.Split.HoldsHead() || m.Split.SharesHead() {
+		var head nn.LinearLayer
+		if lmHead := linears.Make(prefix + "lm_head"); lmHead != nil {
+			head = lmHead
+		} else if lmHead := linears.Make("lm_head"); lmHead != nil {
+			head = lmHead
+		} else if m.EmbedTokens != nil {
+			// Gemma 4 ties output projection to embeddings.
+			head = m.EmbedTokens.AsLinear()
+		} else {
+			return fmt.Errorf("missing lm_head and the embedding a tied head projects through")
+		}
+		var err error
+		if m.LMHead, m.HeadShare, err = m.Split.PlaceHead(head); err != nil {
+			return err
+		}
 	}
 
 	// PLE model-level weights.
@@ -821,261 +1112,17 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 
 	// Decoder layers.
 	for i := range m.NumHiddenLayers {
+		if !m.Split.Owns(int(i)) {
+			continue
+		}
 		layerPrefix := fmt.Sprintf("%slayers.%d", prefix, i)
-		isSliding := isLayerSliding(i, m.TextConfig)
-
-		donor, isShared := m.KVShareMap[i]
-		if !isShared {
-			donor = -1
+		layer, err := model.LoadLayer(m.Split, tensors, layerPrefix+".", m.Split.Tensor(),
+			func() (*DecoderLayer, error) { return m.loadLayer(tensors, linears, layerPrefix, i) },
+			func(l *DecoderLayer, s *nn.Shard) error { return l.shard(m.TextConfig, s) })
+		if err != nil {
+			return err
 		}
-
-		layer := &DecoderLayer{
-			LayerIdx:     i,
-			IsSliding:    isSliding,
-			KVShareDonor: donor,
-			IsDonor:      m.KVDonors[i],
-			Attention:    &Attention{},
-			MLP:          &MLP{},
-		}
-
-		// Norms.
-		if w := tensors[layerPrefix+".input_layernorm.weight"]; w != nil {
-			layer.InputNorm = nn.NewRMSNorm(w, m.RMSNormEps)
-		}
-		if w := tensors[layerPrefix+".post_attention_layernorm.weight"]; w != nil {
-			layer.PostAttnNorm = nn.NewRMSNorm(w, m.RMSNormEps)
-		}
-		if w := tensors[layerPrefix+".pre_feedforward_layernorm.weight"]; w != nil {
-			layer.PreFFNorm = nn.NewRMSNorm(w, m.RMSNormEps)
-		}
-		if w := tensors[layerPrefix+".post_feedforward_layernorm.weight"]; w != nil {
-			layer.PostFFNorm = nn.NewRMSNorm(w, m.RMSNormEps)
-		}
-
-		// Attention projections.
-		layer.Attention.QProj = linears.Make(layerPrefix + ".self_attn.q_proj")
-		layer.Attention.KProj = linears.Make(layerPrefix + ".self_attn.k_proj")
-		layer.Attention.VProj = linears.Make(layerPrefix + ".self_attn.v_proj")
-		layer.Attention.OProj = linears.Make(layerPrefix + ".self_attn.o_proj")
-
-		if w := tensors[layerPrefix+".self_attn.q_norm.weight"]; w != nil {
-			layer.Attention.QNorm = nn.NewRMSNorm(w, m.RMSNormEps)
-		}
-		if w := tensors[layerPrefix+".self_attn.k_norm.weight"]; w != nil {
-			layer.Attention.KNorm = nn.NewRMSNorm(w, m.RMSNormEps)
-		}
-
-		// MLP.
-		layer.MLP.GateProj = linears.Make(layerPrefix + ".mlp.gate_proj")
-		layer.MLP.UpProj = linears.Make(layerPrefix + ".mlp.up_proj")
-		layer.MLP.DownProj = linears.Make(layerPrefix + ".mlp.down_proj")
-
-		// Layer scalar (all layers in new weights, was full-attention only in earlier releases).
-		if w := tensors[layerPrefix+".layer_scalar"]; w != nil {
-			layer.LayerScalar = w
-		}
-
-		// MoE components.
-		if m.EnableMoeBlock {
-			// Router.
-			routerProj := linears.Make(layerPrefix + ".router.proj")
-			// Raw safetensors uses ".router.scale"; runner.go remaps to "_scale".
-			routerScale := tensors[layerPrefix+".router.scale"]
-			if routerScale == nil {
-				routerScale = tensors[layerPrefix+".router_scale"]
-			}
-			if routerProj == nil || routerScale == nil {
-				return fmt.Errorf("layer %d: missing router weights", i)
-			}
-			layer.Router = &Router{
-				Proj:  routerProj,
-				Scale: routerScale,
-			}
-
-			// MoE expert weights. Try pre-stacked (BF16 from HF) first,
-			// then per-expert (from quantized create path).
-			perExpertScale := tensors[layerPrefix+".router.per_expert_scale"]
-			if perExpertScale == nil {
-				perExpertScale = tensors[layerPrefix+".moe.per_expert_scale"]
-			}
-			if perExpertScale == nil {
-				return fmt.Errorf("layer %d: missing MoE per_expert_scale", i)
-			}
-
-			moe := &MoEBlock{PerExpertScale: perExpertScale}
-
-			// Experts ship with gate+up fused into one pre-stacked tensor under
-			// a few different names: HF (.experts./.moe.) and the create
-			// pipeline (.moe.switch_mlp.), each with or without a ".weight"
-			// suffix. Resolve the gate_up projection once, then let
-			// loadFusedExperts decide quantized vs dense from its scales.
-			if gateUpKey, gateUp := firstTensorKey(tensors,
-				layerPrefix+".experts.gate_up_proj.weight", layerPrefix+".experts.gate_up_proj",
-				layerPrefix+".moe.gate_up_proj.weight", layerPrefix+".moe.gate_up_proj",
-				layerPrefix+".moe.switch_mlp.gate_up_proj.weight", layerPrefix+".moe.switch_mlp.gate_up_proj",
-			); gateUp != nil {
-				downKey := strings.Replace(gateUpKey, "gate_up_proj", "down_proj", 1)
-				down := tensors[downKey]
-				if down == nil {
-					return fmt.Errorf("layer %d: missing MoE down_proj for fused gate_up_proj %q", i, gateUpKey)
-				}
-				m.loadFusedExperts(moe, tensors, gateUpKey, gateUp, downKey, down)
-			} else if gateW := firstNonNil(tensors,
-				layerPrefix+".experts.gate_proj", layerPrefix+".moe.gate_proj"); gateW != nil {
-				// Separate (non-fused) pre-stacked gate/up projections (older HF
-				// layout, dense only). Transpose for GatherMM.
-				moe.GateWeight = model.TransposeExpertWeightForGatherMM(gateW)
-				moe.UpWeight = model.TransposeExpertWeightForGatherMM(firstNonNil(tensors,
-					layerPrefix+".experts.up_proj", layerPrefix+".moe.up_proj"))
-				moe.DownWeight = model.TransposeExpertWeightForGatherMM(firstNonNil(tensors,
-					layerPrefix+".experts.down_proj", layerPrefix+".moe.down_proj"))
-				if moe.UpWeight == nil || moe.DownWeight == nil {
-					return fmt.Errorf("layer %d: incomplete pre-stacked MoE weights", i)
-				}
-			} else {
-				// Per-expert tensors (from create path).
-				// Try separate gate_proj/up_proj first, then fused gate_up_proj.
-				gateStacked, upStacked, downStacked := collectExpertProjections(
-					tensors, m.TextConfig,
-					[]string{layerPrefix + ".experts", layerPrefix + ".moe.experts"},
-					m.NumExperts,
-				)
-
-				if gateStacked == nil && upStacked == nil {
-					// Try fused gate_up_proj format — split along axis 1 (out-dim).
-					// For quantized weights, also split scales and biases.
-					gateUpStacked := collectExpertProjection(tensors, m.TextConfig,
-						layerPrefix+".moe.experts", "gate_up_proj", m.NumExperts)
-					if gateUpStacked != nil {
-						dims := gateUpStacked.Weight.Dims()
-						if len(dims) >= 2 {
-							mid := int32(dims[1] / 2)
-							gateStacked = &stackedExpertResult{
-								Weight:    sliceAxis1(gateUpStacked.Weight, 0, mid),
-								Bits:      gateUpStacked.Bits,
-								GroupSize: gateUpStacked.GroupSize,
-								Mode:      gateUpStacked.Mode,
-							}
-							upStacked = &stackedExpertResult{
-								Weight:    sliceAxis1(gateUpStacked.Weight, mid, int32(dims[1])),
-								Bits:      gateUpStacked.Bits,
-								GroupSize: gateUpStacked.GroupSize,
-								Mode:      gateUpStacked.Mode,
-							}
-							if gateUpStacked.Scales != nil {
-								sDims := gateUpStacked.Scales.Dims()
-								sMid := int32(sDims[1] / 2)
-								gateStacked.Scales = sliceAxis1(gateUpStacked.Scales, 0, sMid)
-								upStacked.Scales = sliceAxis1(gateUpStacked.Scales, sMid, int32(sDims[1]))
-							}
-							if gateUpStacked.Biases != nil {
-								bDims := gateUpStacked.Biases.Dims()
-								bMid := int32(bDims[1] / 2)
-								gateStacked.Biases = sliceAxis1(gateUpStacked.Biases, 0, bMid)
-								upStacked.Biases = sliceAxis1(gateUpStacked.Biases, bMid, int32(bDims[1]))
-							}
-							gateStacked.GlobalScales = gateUpStacked.GlobalScales
-							upStacked.GlobalScales = gateUpStacked.GlobalScales
-						}
-					}
-				}
-
-				if gateStacked == nil || upStacked == nil || downStacked == nil {
-					return fmt.Errorf("layer %d: missing MoE expert weights", i)
-				}
-				// Use GatherQMM if all projections have quantized weights.
-				if gateStacked.Scales != nil && upStacked.Scales != nil && downStacked.Scales != nil {
-					moe.GateWeightQ = gateStacked.Weight
-					moe.GateScales = gateStacked.Scales
-					moe.GateBiases = gateStacked.Biases
-					moe.GateGlobalScales = gateStacked.GlobalScales
-					moe.UpWeightQ = upStacked.Weight
-					moe.UpScales = upStacked.Scales
-					moe.UpBiases = upStacked.Biases
-					moe.UpGlobalScales = upStacked.GlobalScales
-					moe.DownWeightQ = downStacked.Weight
-					moe.DownScales = downStacked.Scales
-					moe.DownBiases = downStacked.Biases
-					moe.DownGlobalScales = downStacked.GlobalScales
-					moe.UseQuantized = true
-					moe.GateGroupSize = gateStacked.GroupSize
-					moe.GateBits = gateStacked.Bits
-					moe.UpGroupSize = upStacked.GroupSize
-					moe.UpBits = upStacked.Bits
-					moe.DownGroupSize = downStacked.GroupSize
-					moe.DownBits = downStacked.Bits
-					moe.QuantMode = gateStacked.Mode
-					moe.DownQuantMode = downStacked.Mode
-				} else {
-					// Unquantized: transpose for GatherMM (expects [experts, in, out]).
-					moe.GateWeight = model.TransposeExpertWeightForGatherMM(denseStackedExpertResult(gateStacked))
-					moe.UpWeight = model.TransposeExpertWeightForGatherMM(denseStackedExpertResult(upStacked))
-					moe.DownWeight = model.TransposeExpertWeightForGatherMM(denseStackedExpertResult(downStacked))
-				}
-			}
-			layer.MoE = moe
-
-			// Additional norms for MoE dual-path.
-			if w := tensors[layerPrefix+".post_feedforward_layernorm_1.weight"]; w != nil {
-				layer.PostFFNorm1 = nn.NewRMSNorm(w, m.RMSNormEps)
-			}
-			if w := tensors[layerPrefix+".post_feedforward_layernorm_2.weight"]; w != nil {
-				layer.PostFFNorm2 = nn.NewRMSNorm(w, m.RMSNormEps)
-			}
-			if w := tensors[layerPrefix+".pre_feedforward_layernorm_2.weight"]; w != nil {
-				layer.PreFFNorm2 = nn.NewRMSNorm(w, m.RMSNormEps)
-			}
-
-			if layer.PostFFNorm1 == nil || layer.PostFFNorm2 == nil || layer.PreFFNorm2 == nil {
-				return fmt.Errorf("layer %d: missing MoE norm weights", i)
-			}
-		}
-
-		// PLE per-layer weights.
-		if m.HiddenSizePerLayer > 0 {
-			layer.PLE = &PLELayer{}
-			layer.PLE.InputGate = linears.Make(layerPrefix + ".per_layer_input_gate")
-			layer.PLE.Projection = linears.Make(layerPrefix + ".per_layer_projection")
-			if w := tensors[layerPrefix+".post_per_layer_input_norm.weight"]; w != nil {
-				layer.PLE.PostNorm = nn.NewRMSNorm(w, m.RMSNormEps)
-			}
-
-			if layer.PLE.InputGate == nil || layer.PLE.Projection == nil || layer.PLE.PostNorm == nil {
-				return fmt.Errorf("layer %d: missing PLE weights", i)
-			}
-		}
-
-		// Validation.
-		if layer.InputNorm == nil {
-			return fmt.Errorf("layer %d: missing input_layernorm", i)
-		}
-		if layer.PostAttnNorm == nil {
-			return fmt.Errorf("layer %d: missing post_attention_layernorm", i)
-		}
-		if layer.PreFFNorm == nil {
-			return fmt.Errorf("layer %d: missing pre_feedforward_layernorm", i)
-		}
-		if layer.PostFFNorm == nil {
-			return fmt.Errorf("layer %d: missing post_feedforward_layernorm", i)
-		}
-		if layer.Attention.QProj == nil || layer.Attention.OProj == nil {
-			return fmt.Errorf("layer %d: missing attention q/o projections", i)
-		}
-		if layer.Attention.KProj == nil {
-			return fmt.Errorf("layer %d: missing attention k projection", i)
-		}
-		// VProj is nil for K=V full-attention layers (value_states = key_states).
-		useAltAttn := m.AttentionKEqV && !isSliding
-		if layer.Attention.VProj == nil && !useAltAttn {
-			return fmt.Errorf("layer %d: missing attention v projection", i)
-		}
-		if layer.Attention.QNorm == nil || layer.Attention.KNorm == nil {
-			return fmt.Errorf("layer %d: missing attention q/k norms", i)
-		}
-		if layer.MLP.GateProj == nil || layer.MLP.UpProj == nil || layer.MLP.DownProj == nil {
-			return fmt.Errorf("layer %d: missing mlp projections", i)
-		}
-
+		layer.split = m.Split
 		m.Layers[i] = layer
 	}
 
@@ -1084,15 +1131,24 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		return fmt.Errorf("missing precomputed final norm weight")
 	}
 
-	if m.Vision != nil {
+	if m.Split.Tensor() {
+		m.TextConfig = localConfig(m.TextConfig, m.Split.Cut())
+	}
+
+	// Only the ranks that embed encode media.
+	if m.Vision != nil && m.Split.Encodes() {
 		if err := m.loadVisionWeights(tensors, linears); err != nil {
 			return err
 		}
 	}
-	if m.Audio != nil {
+	if m.Audio != nil && m.Split.Encodes() {
 		if err := m.loadAudioWeights(tensors, linears); err != nil {
 			return err
 		}
+	}
+	if m.Vision != nil {
+		// Image layout reads the tower's table size, which the first rank holds.
+		m.Vision.positionEmbeddingSize = int(m.Split.FromFirst([]int32{int32(m.Vision.positionEmbeddingSize)})[0])
 	}
 
 	return nil
@@ -1112,7 +1168,7 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 		}
 	}
 
-	h := m.EmbedTokens.Forward(ids)
+	h := m.Split.Input(m.EmbedTokens, ids)
 	h = mlx.MulScalar(h, m.EmbedScale)
 	if len(b.Media) > 0 {
 		h = m.scatterMedia(h, b)
@@ -1136,8 +1192,11 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 	}
 
 	var features []*mlx.Array
-	nextFeature := 0
 	for i, layer := range m.Layers {
+		h = m.Split.Handoff(i, h)
+		if !m.Split.Owns(i) {
+			continue
+		}
 		var c cache.Layer
 		if caches != nil && i < len(caches) {
 			c = caches[i]
@@ -1164,9 +1223,8 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 
 		var donorKV *sharedHistory
 		h, donorKV = layer.Forward(h, b, c, positions, B, L, m.TextConfig, pleInput, donor, mask)
-		if nextFeature < len(m.auxHiddenLayers) && i == m.auxHiddenLayers[nextFeature] {
+		if slices.Contains(m.auxHiddenLayers, i) {
 			features = append(features, h)
-			nextFeature++
 		}
 
 		// If this layer is a donor, store its cached KV for later shared layers.
@@ -1174,12 +1232,10 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 			sharedKV[layer.LayerIdx] = *donorKV
 		}
 	}
+	h = m.Split.Handoff(len(m.Layers), h)
 
 	out := mlx.RMSNormFn(h, m.NormScaled, m.RMSNormEps)
-	if len(features) > 0 {
-		return out, mlx.Concatenate(features, -1)
-	}
-	return out, out
+	return m.Split.Taps(out, m.auxHiddenLayers, features)
 }
 
 // SetAuxHiddenLayers selects decoder outputs to condition a DFlash draft.
@@ -1189,14 +1245,31 @@ func (m *Model) SetAuxHiddenLayers(layers []int) {
 
 func (m *Model) NumLayers() int { return len(m.Layers) }
 
-// RawLogits projects through the target head without its output decoration.
+// RawLogits projects through the target head without its output decoration;
+// nil on a split rank that holds no head.
 func (m *Model) RawLogits(hidden *mlx.Array) *mlx.Array {
+	if m.Split.SharesHead() {
+		return m.Split.Gather(m.RawLogitsShare(hidden))
+	}
+	if m.LMHead == nil {
+		return nil
+	}
 	return m.LMHead.Forward(hidden)
 }
 
-func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
-	logits := m.LMHead.Forward(x)
+func (m *Model) RawLogitsShare(x *mlx.Array) *mlx.Array { return m.HeadShare.Forward(x) }
 
+func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
+	return m.decorateLogits(m.LMHead.Forward(x))
+}
+
+func (m *Model) HeadShared() bool { return m.HeadShare != nil }
+
+func (m *Model) UnembedShared(x *mlx.Array) *mlx.Array {
+	return m.decorateLogits(m.Split.Gather(m.HeadShare.Forward(x)))
+}
+
+func (m *Model) decorateLogits(logits *mlx.Array) *mlx.Array {
 	if m.FinalLogitSoftcapping > 0 {
 		cap := mlx.FromValue(m.FinalLogitSoftcapping).AsType(logits.DType())
 		logits = mlx.LogitSoftcap(logits, cap)
@@ -1246,8 +1319,12 @@ func (m *Model) Tokenizer() *tokenizer.Tokenizer {
 	return m.tok
 }
 
-// TokenEmbeddings returns the target's scaled token embeddings for drafts.
+// TokenEmbeddings returns the target's scaled token embeddings for drafts; nil
+// on a split rank that holds no table.
 func (m *Model) TokenEmbeddings(inputIDs *mlx.Array) *mlx.Array {
+	if m.EmbedTokens == nil {
+		return nil
+	}
 	return mlx.MulScalar(m.EmbedTokens.Forward(inputIDs), m.EmbedScale)
 }
 
@@ -1315,6 +1392,7 @@ func sliceLayerDim(combined *mlx.Array, layerIdx, B, L, pleDim int32) *mlx.Array
 func (l *DecoderLayer) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positions *mlx.Array, B, L int32, cfg *TextConfig, pleInput *mlx.Array, donor *sharedHistory, mask nn.AttentionMask) (*mlx.Array, *sharedHistory) {
 	normed := mlx.RMSNormFn(x, l.InputNormScaled, cfg.RMSNormEps)
 	attnOut, kv := l.Attention.Forward(normed, b, c, positions, B, L, l.IsSliding, cfg, donor, mask)
+	attnOut = l.split.Reduce(attnOut)
 	attnOut = mlx.RMSNormFn(attnOut, l.PostAttnNormScaled, cfg.RMSNormEps)
 	h := mlx.Add(x, attnOut)
 
@@ -1324,13 +1402,18 @@ func (l *DecoderLayer) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, posi
 
 		// Path 1: Dense MLP.
 		normed = mlx.RMSNormFn(h, l.PreFFNormScaled, cfg.RMSNormEps)
-		mlpOut := l.MLP.Forward(normed)
+		mlpOut := l.split.Reduce(l.MLP.Forward(normed))
 		mlpOut = mlx.RMSNormFn(mlpOut, l.PostFFNorm1Scaled, cfg.RMSNormEps)
 
 		// Path 2: MoE.
 		scores, inds := l.Router.Forward(h, cfg)
 		normed2 := mlx.RMSNormFn(h, l.PreFFNorm2Scaled, cfg.RMSNormEps)
-		moeOut := l.MoE.Forward(normed2, scores, inds, cfg)
+		moe := l.MoE.Forward(normed2, scores, inds, cfg)
+		if l.split.Tensor() {
+			// Every rank must run the two sums in one order.
+			moe = mlx.After(moe, mlpOut)
+		}
+		moeOut := l.split.Reduce(moe)
 		moeOut = mlx.RMSNormFn(moeOut, l.PostFFNorm2Scaled, cfg.RMSNormEps)
 
 		// Combine and apply outer post-norm.
@@ -1340,7 +1423,7 @@ func (l *DecoderLayer) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, posi
 	} else {
 		// Standard single MLP path.
 		normed = mlx.RMSNormFn(h, l.PreFFNormScaled, cfg.RMSNormEps)
-		mlpOut := l.MLP.Forward(normed)
+		mlpOut := l.split.Reduce(l.MLP.Forward(normed))
 		mlpOut = mlx.RMSNormFn(mlpOut, l.PostFFNormScaled, cfg.RMSNormEps)
 		h = mlx.Add(h, mlpOut)
 	}

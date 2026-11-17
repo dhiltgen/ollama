@@ -3,6 +3,7 @@ package mlxrunner
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/ollama/ollama/mlx"
@@ -61,6 +62,14 @@ type speculation struct {
 	// depth selects each request's draft length and owns the cost/acceptance
 	// models and probe cadence it learns across requests.
 	depth *depthController
+
+	// splitLimit, when positive, is a split's draft length: a block draft's
+	// constant length, or the cap within which the leader's controller steers
+	// every rank. Ranks must agree on every round's length.
+	splitLimit int
+	// lockstep drafts on every rank of a tensor split, each on its share of
+	// the draft head; the leader's sampled tokens reach the others in a sum.
+	lockstep bool
 }
 
 // drafter is the persistent half of a drafting implementation, opening each
@@ -113,6 +122,13 @@ type speculationSession struct {
 	// fixedDepth holds limit for the whole request, bypassing the depth controller.
 	fixedDepth         bool
 	failedVerification bool
+	// steer, on every rank of a split, returns the round's draft length: the
+	// leader's controller picks it (leads) and broadcasts it, so all ranks
+	// draft, park, and resume together, as one machine would. A park comes
+	// with how many rounds it holds, so a parked stretch needs no exchange
+	// until the controller's next probe.
+	steer func() (depth, hold int)
+	leads bool
 
 	// Cost sampling: each round's wall time (start to next start, spanning the
 	// next emit's sync) is attributed to its draft depth only when the depth
@@ -137,6 +153,24 @@ func (s *speculation) open(request request, layout []any) *speculationSession {
 
 	spec := &speculationSession{spec: s, drafter: d, layout: layout, enabled: enabled, depth: s.depth, prevDrafts: -1, roundDrafts: -1}
 	if enabled {
+		// A split's depth is set for every rank alike: only its leader holds
+		// the draft.
+		if s.splitLimit > 0 {
+			spec.limit, spec.fixedDepth = s.splitLimit, true
+			// A block draft keeps its fixed length, which its rounds' shapes
+			// rely on; a head that drafts a token per forward is steered.
+			if split, ok := d.(*splitDraftSession); ok && !split.block {
+				spec.leads = !s.r.follows()
+				spec.steer = func() (int, int) {
+					depth, hold := min(s.depth.scheduled, s.splitLimit), 1
+					if depth == 0 {
+						hold = s.depth.roundsToProbe()
+					}
+					return split.steer(depth, hold)
+				}
+			}
+			return spec
+		}
 		if s.depth.block {
 			spec.depth = s.depth.forBlock()
 		} else if _, ok := s.draft.(model.BlockSelector); ok {
@@ -153,7 +187,7 @@ func (s *speculation) open(request request, layout []any) *speculationSession {
 // draft records nothing: its parked rounds carry logprobs work that would
 // skew the shared depth-0 cost.
 func (s *speculationSession) beginRound() {
-	if !s.enabled || s.fixedDepth {
+	if !s.learns() {
 		return
 	}
 	now := time.Now()
@@ -176,13 +210,17 @@ func (s *speculationSession) endRound(drafted, accepted, observed int) {
 	// A positive depth can produce no drafts when the request has no draft budget
 	// left or its drafter is not primed yet. Keep that choice for the next
 	// eligible round, including across requests, instead of consuming a probe.
-	if !s.enabled || s.fixedDepth || (s.limit > 0 && drafted == 0) {
+	if !s.learns() || (s.limit > 0 && drafted == 0) {
 		return
 	}
 	if observed > 0 {
 		s.depth.acc.observe(observed, accepted)
 	}
-	s.limit = s.depth.next()
+	// A split's leader steers every rank from its controller, which its own
+	// rounds still teach.
+	if next := s.depth.next(); !s.fixedDepth {
+		s.limit = next
+	}
 }
 
 func (s *speculationSession) recordRound(drafted, accepted int) {
@@ -191,6 +229,13 @@ func (s *speculationSession) recordRound(drafted, accepted int) {
 	s.stats.iterations++
 	s.stats.drafted += drafted
 	s.stats.accepted += accepted
+}
+
+// learns reports whether this session's rounds teach the depth controller: a
+// drafting session whose depth isn't fixed, or a split's leader, whose
+// controller steers every rank.
+func (s *speculationSession) learns() bool {
+	return s.enabled && (!s.fixedDepth || s.leads)
 }
 
 func (s *speculationSession) committed(tokens, hiddens *mlx.Array, position int, media []batch.MediaItem) {
@@ -230,6 +275,7 @@ type speculativeDecoder struct {
 	inner    *pipelinedDecoder // pipelines plain tokens while parked; nil while drafting
 	grammar  *grammar
 	scope    *mlx.Scope // holds current across rounds
+	held     int        // further rounds a split's leader parked every rank for
 }
 
 // A logprobs session keeps its draft cache current using the pipelined decoder.
@@ -245,6 +291,17 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 	// Route: end a parked stretch by emitting the inner sample, draft on a
 	// positive length and a primed drafter, else decode parked.
 	var results []sampler.Result
+	if s := st.s; s.steer != nil {
+		if st.held > 0 {
+			st.held--
+			s.limit = 0
+		} else {
+			var hold int
+			if s.limit, hold = s.steer(); s.limit == 0 {
+				st.held = hold - 1
+			}
+		}
+	}
 	if s := st.s; st.inner != nil && s.limit > 0 {
 		var err error
 		results, err = st.resume()
@@ -296,6 +353,10 @@ func (st *speculativeDecoder) advance(next sampler.Result) {
 // so emit it and let the next call draft from it.
 func (st *speculativeDecoder) resume() ([]sampler.Result, error) {
 	next, position, err := st.inner.drain()
+	if r := st.s.spec.r; r.distributed != nil {
+		// Only the leader's grammar can fail the drained token.
+		err = r.shareFailure(err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -423,6 +484,16 @@ func commitSpeculation(caches []cache.Cache, accepted, draftCount, before int) {
 	}
 }
 
+// verdict is a validation round's outcome: the drafts accepted (through an
+// accepted EOS), the leading positions the acceptance model learns from, how
+// many drafts the caches keep, whether an accepted EOS ended generation, and
+// otherwise the target's next token.
+type verdict struct {
+	accepted, observed, keep int
+	done                     bool
+	next                     int32
+}
+
 // accept accepts the longest draft prefix that survives rejection sampling,
 // returning the accepted drafts followed by the target's own next token
 // (residual at a rejection, bonus past a full run), except an accepted EOS
@@ -452,6 +523,9 @@ type draftOutcome struct {
 	err                error
 }
 
+// acceptDrafts validates equal-length rounds in one target forward. On a split
+// the leader validates; the other ranks run the same forward and keep what it
+// keeps.
 func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	outcomes := make([]draftOutcome, len(rounds))
 	if len(rounds) == 0 {
@@ -487,6 +561,10 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		return outcomes
 	}
 
+	// Every exit between schedule and commit must drain the snapshot
+	// schedule and roll the speculative writes back out of the live caches:
+	// an undrained schedule panics the next PrepareSnapshots, and
+	// uncommitted speculative tokens reach the trie through session.close.
 	committed := make([]bool, len(rounds))
 	for i, round := range rounds {
 		scheduleSpeculation(round.s.spec.targets, int(offsets[i])+1, draftCount)
@@ -500,97 +578,47 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 	}()
 
-	type verification struct {
-		acceptedMask, residualTokens, bonusToken *mlx.Array
-		draftIDs                                 []int32
-		constrained                              bool
-	}
-	verified := make([]verification, len(rounds))
+	b := &batch.Batch{InputIDs: mlx.Concatenate(ids, 0), SeqOffsets: offsets, SeqQueryLens: lengths, Layout: layout}
+	verdicts := make([]verdict, len(rounds))
+	errs := make([]error, len(rounds))
 	var auxHiddenSeq *mlx.Array
-	var retainedFeatures []*mlx.Array
-	mlx.ScopedEval(func() []*mlx.Array {
-		hidden, aux := r.Model.Forward(&batch.Batch{
-			InputIDs: mlx.Concatenate(ids, 0), SeqOffsets: offsets, SeqQueryLens: lengths, Layout: layout,
-		}, layers)
-		auxHiddenSeq = aux
-		logits := r.Model.Unembed(hidden)
-		arrays := []*mlx.Array{aux}
-		for i, round := range rounds {
-			v := &verified[i]
-			v.draftIDs = round.candidates.tokens.Ints()
-			v.constrained = round.grammar.constraining()
-			rowLogits := logits.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())
-			if v.constrained {
-				var errs []error
-				rowLogits, errs = r.grammarEngine.mask([]*grammar{round.grammar}, rowLogits, [][]int32{v.draftIDs})
-				if outcomes[i].err = errors.Join(errs...); outcomes[i].err != nil {
-					continue
-				}
+	if r.follows() {
+		mlx.ScopedEval(func() []*mlx.Array {
+			hidden, aux := r.Model.Forward(b, layers)
+			auxHiddenSeq = aux
+			if r.sharedHead != nil {
+				// The leader's validation gathers every rank's share of the logits.
+				return []*mlx.Array{aux, r.unembed(hidden)}
 			}
-			slot := round.s.spec.slotID
-			targetDist := r.Sampler.Distribution(slot, rowLogits, round.candidates.tokens)
-			draftDist := round.candidates.dist
-			v.acceptedMask = r.sampleAcceptedMask(slot, targetDist.SliceRows(0, draftCount), draftDist, round.candidates.tokens)
-			v.residualTokens = r.Sampler.SampleDistribution(slot, targetDist.SliceRows(0, draftCount).ResidualAgainst(draftDist))
-			v.bonusToken = r.sampleTokenAt(slot, targetDist, draftCount)
-			arrays = append(arrays, v.acceptedMask, v.residualTokens, v.bonusToken)
-		}
-		return arrays
-	})
+			return []*mlx.Array{aux}
+		})
+	} else {
+		auxHiddenSeq = r.validateDrafts(b, layers, rounds, verdicts, errs)
+	}
+	if r.distributed != nil {
+		r.shareVerdicts(verdicts, errs)
+	}
 
+	var retainedFeatures []*mlx.Array
 	for i, round := range rounds {
-		out, v := &outcomes[i], &verified[i]
-		if out.err != nil {
+		out, v := &outcomes[i], verdicts[i]
+		if out.err = errs[i]; out.err != nil {
 			continue
 		}
-		for _, ok := range v.acceptedMask.Ints() {
-			if ok == 0 {
-				break
-			}
-			out.accepted++
-		}
-		if out.accepted > draftCount {
-			out.err = fmt.Errorf("speculation validation accepted %d tokens for %d draft tokens", out.accepted, draftCount)
-			continue
-		}
-		out.observed = draftCount
-		commitIDs := make([]int32, 0, out.accepted+1)
-		keep := out.accepted
-		done := false
-		for j, id := range v.draftIDs[:out.accepted] {
-			commitIDs = append(commitIDs, id)
-			if r.Tokenizer.IsEOS(id) {
-				done = true
-				out.accepted, out.observed = j+1, j+1
-				// The terminating token is emitted but not part of the reusable cache.
-				keep = j
-				break
-			}
-		}
-		var nextID int32
-		if !done {
-			if out.accepted < draftCount {
-				nextID = v.residualTokens.Ints()[out.accepted]
-			} else {
-				nextID = v.bonusToken.Int()
-			}
-			commitIDs = append(commitIDs, nextID)
-		}
-		if v.constrained {
-			for _, id := range commitIDs {
-				if out.err = errors.Join(r.grammarEngine.accept([]*grammar{round.grammar}, []int32{id})...); out.err != nil {
-					break
-				}
-			}
-			if out.err != nil {
-				continue
-			}
+		draftIDs := round.candidates.tokens.Ints()
+		commitIDs := slices.Clone(draftIDs[:v.accepted])
+		if !v.done {
+			commitIDs = append(commitIDs, v.next)
 		}
 		before := int(offsets[i])
 		committed[i] = true
-		commitSpeculation(round.s.spec.targets, keep, draftCount, before+1)
-		*round.position = before + 1 + keep
-		runIDs := append([]int32{round.current.Token.Int()}, commitIDs[:keep]...)
+		commitSpeculation(round.s.spec.targets, v.keep, draftCount, before+1)
+		*round.position = before + 1 + v.keep
+
+		// Report the validated run (current plus kept drafts) to the drafter before
+		// returning, so a cancelled emission still leaves it matching the caches. A
+		// done generation's final token is uncommitted; it reaches finish instead.
+		runIDs := append([]int32{round.current.Token.Int()}, commitIDs[:v.keep]...)
 		features := auxHiddenSeq.Slice(mlx.Slice(), mlx.Slice(0, len(runIDs)), mlx.Slice())
 		if len(rounds) > 1 {
 			// Draft sessions retain these features between rounds. Own the row
@@ -599,11 +627,15 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			retainedFeatures = append(retainedFeatures, features)
 		}
 		round.s.drafter.committed(mlx.FromValues(runIDs, 1, len(runIDs)), features, before, nil)
-		out.results = draftResults(v.draftIDs[:out.accepted])
-		if !done {
-			out.results = append(out.results, sampler.Result{Token: mlx.FromValues([]int32{nextID}, 1)})
+
+		out.accepted, out.observed = v.accepted, v.observed
+		out.results = draftResults(draftIDs[:v.accepted])
+		if !v.done {
+			out.results = append(out.results, sampler.Result{Token: mlx.FromValues([]int32{v.next}, 1)})
 		}
-		r.Sampler.Commit(round.s.spec.slotID, commitIDs)
+		if !r.follows() {
+			r.Sampler.Commit(round.s.spec.slotID, commitIDs)
+		}
 	}
 	if len(rounds) > 1 {
 		// Materialize owned features and cache state before a reader can pause.
@@ -617,6 +649,166 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	}
 	return outcomes
 }
+
+// validateDrafts runs the rounds' forward over each current token and its
+// drafts, then decides each row by rejection sampling into verdicts, or errs.
+// It returns the forward's auxiliary hidden states.
+func (r *Runner) validateDrafts(b *batch.Batch, layers []cache.Layer, rounds []draftRound, verdicts []verdict, errs []error) *mlx.Array {
+	draftCount := rounds[0].candidates.tokens.Dim(1)
+	type verification struct {
+		acceptedMask, residualTokens, bonusToken *mlx.Array
+		draftIDs                                 []int32
+		constrained                              bool
+	}
+	verified := make([]verification, len(rounds))
+	var auxHiddenSeq *mlx.Array
+	mlx.ScopedEval(func() []*mlx.Array {
+		hidden, aux := r.Model.Forward(b, layers)
+		auxHiddenSeq = aux
+
+		// Row i of the fused hidden is the state after the token at before+i, so
+		// the rows already line up with the drafts: row 0 (current's state)
+		// predicts draft 0, and the row after the last accepted draft is the
+		// bonus row. No separate base-logits forward exists on this path.
+		logits := r.unembed(hidden)
+		arrays := []*mlx.Array{aux}
+		if r.distributed != nil {
+			// The other ranks run the forward's collectives whether or not a
+			// row validates.
+			arrays = append(arrays, logits)
+		}
+		for i, round := range rounds {
+			v := &verified[i]
+			v.draftIDs = round.candidates.tokens.Ints()
+			v.constrained = round.grammar.constraining()
+			rowLogits := logits.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())
+			if v.constrained {
+				var maskErrs []error
+				rowLogits, maskErrs = r.grammarEngine.mask([]*grammar{round.grammar}, rowLogits, [][]int32{v.draftIDs})
+				if errs[i] = errors.Join(maskErrs...); errs[i] != nil {
+					continue
+				}
+			}
+			slot := round.s.spec.slotID
+			targetDist := r.Sampler.Distribution(slot, rowLogits, round.candidates.tokens)
+			draftDist := round.candidates.dist
+			v.acceptedMask = r.sampleAcceptedMask(slot, targetDist.SliceRows(0, draftCount), draftDist, round.candidates.tokens)
+
+			// The next token is sampled for every possible outcome before anything
+			// is evaluated — the residual at each rejection point in one batched
+			// draw, plus the bonus row — so a single Eval covers acceptance and the
+			// next token instead of a second host round trip after the rejection
+			// point is known.
+			v.residualTokens = r.Sampler.SampleDistribution(slot, targetDist.SliceRows(0, draftCount).ResidualAgainst(draftDist))
+			v.bonusToken = r.sampleTokenAt(slot, targetDist, draftCount)
+			arrays = append(arrays, v.acceptedMask, v.residualTokens, v.bonusToken)
+		}
+		return arrays
+	})
+
+	for i, round := range rounds {
+		if errs[i] != nil {
+			continue
+		}
+		w, v := &verified[i], &verdicts[i]
+		for _, ok := range w.acceptedMask.Ints() {
+			if ok == 0 {
+				break
+			}
+			v.accepted++
+		}
+		if v.accepted > draftCount {
+			errs[i] = fmt.Errorf("speculation validation accepted %d tokens for %d draft tokens", v.accepted, draftCount)
+			continue
+		}
+		v.observed, v.keep = draftCount, v.accepted
+
+		// Find where an accepted EOS ends the run, before committing, so the cut
+		// is known while the per-token rollback snapshots still exist. The EOS also
+		// caps observed: positions past it are held out, not logged as rejections.
+		commitIDs := make([]int32, 0, v.accepted+1)
+		for j, id := range w.draftIDs[:v.accepted] {
+			commitIDs = append(commitIDs, id)
+			if r.Tokenizer.IsEOS(id) {
+				v.done = true
+				v.accepted, v.observed = j+1, j+1
+				// Leave the EOS's own state uncommitted: the next sequence won't
+				// contain this EOS, and recurrent state can't drop a folded-in
+				// token, so committing it would carry the caches past the
+				// reusable prefix and force the next sequence to recompute.
+				v.keep = j
+				break
+			}
+		}
+		if !v.done {
+			if v.accepted < draftCount {
+				v.next = w.residualTokens.Ints()[v.accepted]
+			} else {
+				v.next = w.bonusToken.Int()
+			}
+			commitIDs = append(commitIDs, v.next)
+		}
+		if w.constrained {
+			// The grammar accepts the run the way it accepts every emitted token,
+			// before the caches commit it: on a rejection the deferred rollback
+			// keeps them level with the tokens decode has recorded.
+			for _, id := range commitIDs {
+				if errs[i] = errors.Join(r.grammarEngine.accept([]*grammar{round.grammar}, []int32{id})...); errs[i] != nil {
+					break
+				}
+			}
+		}
+	}
+	return auxHiddenSeq
+}
+
+// shareVerdicts gives every rank of a split the leader's verdict for each
+// row, or its failure.
+func (r *Runner) shareVerdicts(verdicts []verdict, errs []error) {
+	const fields = 6
+	values := make([]int32, fields*len(verdicts))
+	for i, v := range verdicts {
+		row := values[i*fields : (i+1)*fields]
+		row[0], row[1], row[2], row[4] = int32(v.accepted), int32(v.observed), int32(v.keep), v.next
+		if v.done {
+			row[3] = 1
+		}
+		if errs[i] != nil {
+			row[5] = 1
+		}
+	}
+	values = r.distributed.BroadcastInts(values, r.leader())
+	for i := range verdicts {
+		row := values[i*fields : (i+1)*fields]
+		if row[5] == 1 {
+			if errs[i] == nil {
+				errs[i] = errLeaderFailed
+			}
+			verdicts[i] = verdict{}
+			continue
+		}
+		verdicts[i] = verdict{accepted: int(row[0]), observed: int(row[1]), keep: int(row[2]), done: row[3] == 1, next: row[4]}
+	}
+}
+
+// shareFailure gives every rank of a split the leader's failure at a point
+// where only the leader can fail.
+func (r *Runner) shareFailure(err error) error {
+	failed := int32(0)
+	if err != nil {
+		failed = 1
+	}
+	if r.distributed.BroadcastInts([]int32{failed}, r.leader())[0] == 0 {
+		return nil
+	}
+	if err == nil {
+		return errLeaderFailed
+	}
+	return err
+}
+
+// errLeaderFailed ends a split rank's request where its leader's failed.
+var errLeaderFailed = errors.New("the split's leader failed this request")
 
 func (r *Runner) sampleAcceptedMask(slotID int, targetDist, draftDist sampler.Distribution, draftTokens *mlx.Array) *mlx.Array {
 	p := targetDist.Prob(draftTokens)

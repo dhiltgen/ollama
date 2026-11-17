@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
@@ -41,6 +42,9 @@ type request struct {
 	Layout      any // opaque PrepareMedia layout state, stamped on every batch
 	SamplerOpts sample.Options
 	Grammar     *grammarCompilation
+	// constrained is whether a grammar constrains the output, judged on the
+	// round's copy so every rank of a split admits it alike.
+	constrained bool
 }
 
 func (r request) context() context.Context { return r.Ctx }
@@ -75,6 +79,7 @@ type evaluationRequest struct {
 	ctx    context.Context //nolint:containedctx // Queued requests carry caller cancellation to the runner.
 	tokens []int32
 	items  []mediaItem
+	wire   *evaluationWire
 	open   func(*batchSlot, []*prefixCache) (*evaluationState, error)
 	done   chan error
 }
@@ -114,7 +119,25 @@ type Runner struct {
 	Sampler          *sample.Sampler
 	cache            *prefixCache
 	contextLength    int
-	mlxThread        *mlxthread.Thread
+	// embedBudget is EmbedCapacityBudget once read, or 0.
+	embedBudget atomic.Int64
+	mlxThread   *mlxthread.Thread
+	// distributed is this rank's MLX group when the model is split across
+	// ranks; nil for a single-process runner.
+	distributed *mlx.DistributedGroup
+	// splitKind is how the server cut the split this rank belongs to.
+	splitKind splitKind
+	split     *model.Split
+	// sharedHead is the model when every rank of its tensor split projects a
+	// vocabulary share of the output head; nil otherwise.
+	sharedHead model.SharedHead
+	// splitHead is the leader's draft shape, which every rank of a split sizes
+	// draft rounds from; zero when the model has no draft.
+	splitHead draftShape
+	// control carries a split's rounds from its leader to the other ranks.
+	control *httpRounds
+	// pipelinePrefill overlaps ranks' prefill chunks.
+	pipelinePrefill bool
 	// grammarEngine is the structured-output subsystem; nil when the grammar
 	// library or vocabulary failed to load.
 	grammarEngine *grammarEngine
@@ -135,6 +158,7 @@ func (r *Runner) Load(modelName string) error {
 		return err
 	}
 	mlx.Eval(weights...)
+	slog.Debug("weights loaded", "peak", mlx.PrettyBytes(mlx.PeakMemory()), "held", mlx.PrettyBytes(mlx.ActiveMemory()))
 	mlx.ClearCache()
 	r.weights = mlx.NewScope()
 	r.weights.Attach(weights...)
@@ -164,7 +188,14 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		if s, ok := m.(model.SkippedTensorsModel); ok {
 			skippedTensors = s.SkippedTensorNames()
 		}
-		tensors, e := loadTensorsFromManifest(root, skippedTensors)
+		// A split rank loads only its own part of the model.
+		var wantsTensor func(string) bool
+		if r.distributed != nil {
+			if wantsTensor, err = r.splitModel(m, root.Manifest); err != nil {
+				return nil
+			}
+		}
+		tensors, e := loadTensorsFromManifest(root, skippedTensors, wantsTensor)
 		if e != nil {
 			err = e
 			return nil
@@ -173,7 +204,8 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		// On Metal, materialize the loaded tensors with CPU reads before any
 		// weight graph exists, so the weight eval never commits a command buffer
 		// that waits on file data. CUDA loads read at dispatch and need no pre-pass.
-		if mlx.MetalIsAvailable() {
+		// A tensor split rank reads each layer as it cuts it, and the rest after.
+		if mlx.MetalIsAvailable() && !r.split.Tensor() {
 			mlx.Eval(slices.Collect(maps.Values(tensors))...)
 		}
 
@@ -183,25 +215,48 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		if err = m.LoadWeights(tensors); err != nil {
 			return nil
 		}
+		if mlx.MetalIsAvailable() && r.split.Tensor() {
+			mlx.Eval(slices.Collect(maps.Values(tensors))...)
+		}
 
 		var draftModel model.DraftModel
 		draft, e := model.NewDraft(root, m)
+		if errors.Is(e, model.ErrDraftUnsupported) {
+			slog.Info("running without the draft", "reason", e)
+			draft, e = nil, nil
+		}
 		if e != nil {
 			err = e
 			return nil
 		}
-		if draft != nil {
-			if err = draft.LoadWeights(tensors); err != nil {
+		// Only a split's leader holds a separate draft's weights, unless every
+		// rank drafts.
+		if draft != nil && (r.split.Leads() || r.split.SharesHead()) {
+			e := draft.LoadWeights(tensors)
+			switch {
+			case errors.Is(e, model.ErrDraftUnsupported):
+				slog.Info("running without the draft", "reason", e)
+				draft = nil
+				if t, ok := m.(interface{ SetAuxHiddenLayers([]int) }); ok {
+					t.SetAuxHiddenLayers(nil)
+				}
+			case e != nil:
+				err = e
 				return nil
+			default:
+				draftModel = draft
 			}
-			draftModel = draft
-		} else if sd, ok := m.(model.SelfDraft); ok {
+		}
+		if sd, ok := m.(model.SelfDraft); ok && draft == nil {
 			// Inline draft head: already loaded with the target; nil if none shipped.
 			draftModel = sd.SelfDraft()
 		}
+		if !r.split.Leads() && !r.split.SharesHead() {
+			draftModel = nil
+		}
 
 		w := mlx.Collect(m)
-		if draft != nil {
+		if draftModel != nil && draft != nil {
 			draftArrays := mlx.Collect(draft)
 			w = append(w, draftArrays...)
 			if root.Draft != nil {
@@ -212,6 +267,10 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		}
 
 		r.Model = m
+		if sh, ok := m.(model.SharedHead); ok && sh.HeadShared() {
+			r.sharedHead = sh
+			slog.Info("output head shared by vocabulary", "rank", r.distributed.Rank())
+		}
 		r.checkpoints = newRunnerCheckpoints(root.Manifest)
 		if r.checkpoints != nil {
 			r.checkpoints.layout = r.cacheLayout
@@ -232,18 +291,40 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		if _, ok := m.(interface{ EmbeddingDim() int }); ok {
 			return w
 		}
-		caches := m.NewCaches()
+		caches := r.split.Caches(m.NewCaches())
 		draftCaches := newDraftCaches(draftModel)
 		r.cache = newPrefixCache(slices.Concat(caches, draftCaches))
 		r.Sampler = sample.New(r.contextLength)
-		r.spec = newSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
-		var capacity int
-		if r.parallel <= 0 && mlx.MetalIsAvailable() {
-			capacity = parallelContextLength(r.contextLength, r.parallelContext)
+		if r.split != nil {
+			// The others follow the leader's draft rounds, which they size from
+			// its draft's shape; only the leader holds the draft.
+			r.splitHead = r.shareDraftShape(shapeOf(draftModel))
+			r.spec = newSplitSpeculation(r, pipelineSlot, r.splitHead, draftModel, caches, draftCaches)
+			if r.spec != nil && r.spec.lockstep {
+				slog.Info("drafting in step with the leader", "rank", r.distributed.Rank())
+			}
+			// The look-ahead moves prefill snapshot offsets, which segment
+			// recurrent kernels and key the prefix trie, so every rank uses the
+			// leader's.
+			r.cache.draftLookahead = int(r.distributed.BroadcastInts([]int32{int32(r.cache.draftLookahead)}, r.leader())[0])
+			// A pipeline stage hands on only its hidden state, not the layers
+			// a block draft taps. A tensor split has no stages: every rank
+			// prefills each chunk at once.
+			r.pipelinePrefill = !r.splitHead.block && !r.split.Tensor()
+		} else {
+			r.spec = newSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
 		}
-		width, fullContextBytes := modelShapes(m, draftModel, capacity)
-		r.fullContextBytes = fullContextBytes
-		r.grammarEngine = newGrammarEngine(width, r.Tokenizer)
+		// Only a split's leader holds the head and samples, so only it
+		// constrains output.
+		if r.split.Leads() {
+			var capacity int
+			if r.parallel <= 0 && mlx.MetalIsAvailable() {
+				capacity = parallelContextLength(r.contextLength, r.parallelContext)
+			}
+			width, fullContextBytes := modelShapes(m, draftModel, capacity)
+			r.fullContextBytes = fullContextBytes
+			r.grammarEngine = newGrammarEngine(width, r.Tokenizer)
+		}
 
 		return w
 	})
@@ -294,7 +375,12 @@ func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, 
 			SeqQueryLens: []int32{1},
 		}
 		hidden, aux := m.Forward(b, cache.Layers(caches))
-		logits := m.Unembed(hidden)
+		var logits *mlx.Array
+		if sh, ok := m.(model.SharedHead); ok && sh.HeadShared() {
+			logits = sh.UnembedShared(hidden)
+		} else {
+			logits = m.Unembed(hidden)
+		}
 		width = logits.Dim(logits.NumDims() - 1)
 		if tokens <= 0 {
 			return
@@ -381,7 +467,10 @@ func configureWiredMemory() {
 // .bias → _qbias with complete knowledge of which base names have .scale
 // entries. This avoids a race condition where Go map iteration order could
 // cause .bias to be processed before .scale within the same blob.
-func loadTensorsFromManifest(root *model.Root, skippedTensors []string) (map[string]*mlx.Array, error) {
+//
+// skippedTensors are left out by name; wantsTensor, when set, declines whole
+// tensor layers, as a rank of a layer split does for the others' layers.
+func loadTensorsFromManifest(root *model.Root, skippedTensors []string, wantsTensor func(string) bool) (map[string]*mlx.Array, error) {
 	skip := make(map[string]bool, len(skippedTensors))
 	for _, name := range skippedTensors {
 		skip[name] = true
@@ -391,6 +480,9 @@ func loadTensorsFromManifest(root *model.Root, skippedTensors []string) (map[str
 	rawTensors := make(map[string]*mlx.Array)
 	seen := make(map[string]bool)
 	for _, layer := range root.Manifest.TensorLayers() {
+		if wantsTensor != nil && !wantsTensor(layer.Name) {
+			continue
+		}
 		if seen[layer.Digest] {
 			continue
 		}
@@ -465,7 +557,14 @@ func (r *Runner) Run(ctx context.Context, stop <-chan struct{}, host, port strin
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 
-	g.Go(func() error { return r.runBatchRequests(ctx, stop) })
+	g.Go(func() error {
+		// The runner ends with its scheduler, which a split's other ranks end
+		// once their leader's rounds do; its server would keep it alive.
+		if err := r.runBatchRequests(ctx, stop); err != nil {
+			return err
+		}
+		return context.Canceled
+	})
 
 	g.Go(func() error {
 		slog.Info("Starting HTTP server", "host", host, "port", port)

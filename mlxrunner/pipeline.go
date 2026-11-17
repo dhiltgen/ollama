@@ -181,6 +181,9 @@ type prefillCursor struct {
 	media               *requestMedia
 	processed, position int
 	started             time.Time
+	// pipeline runs a split's chunks as a pipeline across its ranks; nil once
+	// it drains, and when not split.
+	pipeline *prefillPipeline
 }
 
 func (r *Runner) newPrefill(session *cacheSession, spec *speculationSession, media *requestMedia) *prefillCursor {
@@ -194,32 +197,24 @@ func (r *Runner) newPrefill(session *cacheSession, spec *speculationSession, med
 	session.scheduleGenerationSnapshots()
 	// Free restored items' buffers now: on a full cache hit the loop never runs.
 	media.free(p.position)
+	if r.split != nil && r.pipelinePrefill {
+		p.pipeline = p.newPipeline()
+	}
 	return p
 }
 
-func (p *prefillCursor) step(ctx context.Context) (bool, error) {
+func (p *prefillCursor) step() (bool, error) {
 	tokens := p.session.remaining
-	if err := ctx.Err(); err != nil {
-		// Settle the drafter with the next prompt token so the caches
-		// rest level with the recorded keys and a retry resumes exactly
-		// where this prefill stopped.
-		p.spec.settle(mlx.FromValues(tokens[p.processed:p.processed+1], 1))
-		return false, err
+	if p.pipeline != nil {
+		if !p.pipeline.advance() {
+			return false, nil
+		}
+		p.endPipeline()
 	}
 	if len(tokens)-p.processed <= 1 {
 		return true, nil
 	}
-	var n int
-	if plan := p.session.prefill; len(plan) > 0 {
-		i, atEnd := slices.BinarySearch(plan, p.position)
-		if atEnd {
-			i++
-		}
-		n = plan[i] - p.position
-	} else {
-		chunk := min(prefillChunkSize(), len(tokens)-p.processed-1)
-		n = p.media.extendChunk(p.position, chunk, len(p.session.inputs)-1)
-	}
+	n := p.chunkAt(p.position, p.processed)
 	mlx.Scoped(func() {
 		chunkIDs := mlx.FromValues(tokens[p.processed:p.processed+n], 1, n)
 		chunkMedia := p.media.batchMedia(p.position, n)
@@ -233,13 +228,7 @@ func (p *prefillCursor) step(ctx context.Context) (bool, error) {
 			}, cache.Layers(p.session.caches))
 			return []*mlx.Array{auxHidden}
 		})[0]
-		var state []*mlx.Array
-		for _, c := range p.session.caches {
-			if c != nil {
-				state = append(state, c.State()...)
-			}
-		}
-		mlx.Eval(state...)
+		mlx.Eval(p.r.joinRanks(p.cacheState(), auxHidden)...)
 		// Report to the drafter only after the chunk's eval: a draft
 		// flush evaluates.
 		p.spec.committed(chunkIDs, auxHidden, p.position, chunkMedia)
@@ -250,9 +239,62 @@ func (p *prefillCursor) step(ctx context.Context) (bool, error) {
 	p.processed += n
 	p.position += n
 	slog.Info("Prompt processing progress", "processed", p.processed, "total", len(tokens))
-	logutil.TraceContext(ctx, "mlx prompt forward", "processed", p.processed, "total", len(tokens), "tokens", n, "memory", mlx.Memory{})
+	logutil.TraceContext(context.Background(), "mlx prompt forward", "processed", p.processed, "total", len(tokens), "tokens", n, "memory", mlx.Memory{})
 	mlx.ClearCache()
 	return len(tokens)-p.processed <= 1, nil
+}
+
+// chunkAt is the length of the prefill chunk at position, processed tokens
+// into the remaining prompt: the session's aligned plan when it has one.
+func (p *prefillCursor) chunkAt(position, processed int) int {
+	if plan := p.session.prefill; len(plan) > 0 {
+		i, atEnd := slices.BinarySearch(plan, position)
+		if atEnd {
+			i++
+		}
+		return plan[i] - position
+	}
+	chunk := min(prefillChunkSize(), len(p.session.remaining)-processed-1)
+	return p.media.extendChunk(position, chunk, len(p.session.inputs)-1)
+}
+
+func (p *prefillCursor) cacheState() []*mlx.Array {
+	var state []*mlx.Array
+	for _, c := range p.session.caches {
+		if c != nil {
+			state = append(state, c.State()...)
+		}
+	}
+	return state
+}
+
+// progress changes with every step that does work. A split's pipeline counts
+// its tokens only once it drains, so its steps count until then.
+func (p *prefillCursor) progress() int {
+	if p.pipeline != nil {
+		return p.processed + p.pipeline.step
+	}
+	return p.processed
+}
+
+func (p *prefillCursor) endPipeline() {
+	p.processed += p.pipeline.done
+	p.position += p.pipeline.done
+	p.pipeline.close()
+	p.pipeline = nil
+}
+
+// stop ends the prefill where it stands. A split first finishes the chunks
+// its pipeline has in flight. The drafter settles with the next prompt token
+// so the caches rest level with the recorded keys and a retry resumes exactly
+// where this prefill stopped.
+func (p *prefillCursor) stop() {
+	if p.pipeline != nil {
+		p.pipeline.stop()
+		p.endPipeline()
+	}
+	tokens := p.session.remaining
+	p.spec.settle(mlx.FromValues(tokens[p.processed:p.processed+1], 1))
 }
 
 func (p *prefillCursor) seed() *mlx.Array {
@@ -365,6 +407,11 @@ func (r *Runner) pipelinedDecoder(slotID int, spec *speculationSession, caches [
 	}
 	logits := t.constrain(t.forward(seed), nil)
 	t.pending = t.sample(logits)
+	if r.distributed != nil {
+		// Only the leader's grammar can fail the first mask, and the next call
+		// acts on it before a round could tell the other ranks.
+		t.err = r.shareFailure(t.err)
+	}
 	return t
 }
 
@@ -421,8 +468,8 @@ func (t *pipelinedDecoder) forward(token *mlx.Array) *mlx.Array {
 		}, cache.Layers(t.caches))
 		t.spec.committed(token, auxHidden, t.position, nil)
 		t.position += token.Dim(1)
-		logits := t.r.Model.Unembed(hidden)
-		return []*mlx.Array{logits.Slice(mlx.Slice(), mlx.Slice(logits.Dim(1)-1), mlx.Slice())}
+		// Only the last position samples; a shared head gathers that row alone.
+		return []*mlx.Array{t.r.unembed(hidden.Slice(mlx.Slice(), mlx.Slice(hidden.Dim(1)-1), mlx.Slice()))}
 	})[0]
 }
 
@@ -430,7 +477,7 @@ func (t *pipelinedDecoder) forward(token *mlx.Array) *mlx.Array {
 // unconstrained step it fuses onto the forward's chain, so the whole step
 // is in flight before the previous tokens are synchronized.
 func (t *pipelinedDecoder) sample(logits *mlx.Array) sampler.Result {
-	next := t.r.Sampler.Sample([]int{t.slotID}, logits.Squeeze(1))
+	next := t.r.sampleTokens([]int{t.slotID}, logits.Squeeze(1))
 	mlx.AsyncEval(next.Arrays()...)
 	t.scope.Attach(next.Arrays()...)
 	return next

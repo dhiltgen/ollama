@@ -3,10 +3,14 @@ package discover
 import (
 	"context"
 	"errors"
+	"maps"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 )
@@ -397,4 +401,316 @@ func TestBootstrapDevicesWithStatusWatchdogReturnsOnDeadline(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("discovery function did not finish after release")
 	}
+}
+
+const (
+	testCUDADir   = "/lib/ollama/cuda_v12"
+	testROCmDir   = "/lib/ollama/rocm"
+	testVulkanDir = "/lib/ollama/vulkan"
+)
+
+// gpu is a 24564 MiB device with freeMiB free. With a dir it is a device
+// bootstrap discovered there; without, one a listing or a runner reports.
+func gpu(name, dir string, freeMiB uint64) ml.DeviceInfo {
+	library := strings.TrimRight(name, "0123456789")
+	dev := ml.DeviceInfo{
+		DeviceID:    ml.DeviceID{ID: strings.TrimPrefix(name, library), Library: library},
+		Name:        name,
+		Description: "NVIDIA GeForce RTX 4090",
+		TotalMemory: 24564 * format.MebiByte,
+		FreeMemory:  freeMiB * format.MebiByte,
+	}
+	if dir != "" {
+		dev.LibraryPath = []string{ml.LibOllamaPath, dir}
+	}
+	return dev
+}
+
+// setDiscovered makes discovered the devices bootstrap found.
+func setDiscovered(t *testing.T, discovered []ml.DeviceInfo) {
+	t.Helper()
+	deviceMu.Lock()
+	defer deviceMu.Unlock()
+	oldDevices, oldLibDirs := devices, libDirs
+	t.Cleanup(func() {
+		deviceMu.Lock()
+		defer deviceMu.Unlock()
+		devices, libDirs = oldDevices, oldLibDirs
+	})
+	devices = slices.Clone(discovered)
+	libDirs = make(map[string]struct{})
+	for _, dev := range devices {
+		if dir := dev.LibraryPath[len(dev.LibraryPath)-1]; dir != ml.LibOllamaPath {
+			libDirs[dir] = struct{}{}
+		}
+	}
+	if len(libDirs) == 0 {
+		libDirs[""] = struct{}{}
+	}
+}
+
+// refreshedMiB refreshes free memory and returns what each device now has free.
+func refreshedMiB(t *testing.T, runners []ml.FilteredRunnerDiscovery, list deviceLister) []uint64 {
+	t.Helper()
+	deviceMu.Lock()
+	defer deviceMu.Unlock()
+	refreshFreeMemory(t.Context(), runners, list)
+	free := make([]uint64, len(devices))
+	for i, dev := range devices {
+		free[i] = dev.FreeMemory / format.MebiByte
+	}
+	return free
+}
+
+// loadedRunner reports the free memory it saw on its devices when it loaded.
+type loadedRunner []ml.DeviceInfo
+
+func (r loadedRunner) GetPort() int    { return 0 }
+func (r loadedRunner) HasExited() bool { return false }
+
+func (r loadedRunner) GetActiveDeviceIDs() []ml.DeviceID {
+	ids := make([]ml.DeviceID, len(r))
+	for i, dev := range r {
+		ids[i] = dev.DeviceID
+	}
+	return ids
+}
+
+func (r loadedRunner) GetDeviceInfos(context.Context) []ml.DeviceInfo {
+	return r
+}
+
+func TestRefreshFreeMemory(t *testing.T) {
+	resized := gpu("CUDA1", "", 22000)
+	resized.TotalMemory = 16384 * format.MebiByte
+	replaced := gpu("CUDA1", "", 22000)
+	replaced.Description = "NVIDIA GeForce RTX 3090"
+	// Filtering renumbers the devices bootstrap keeps; a listing is unfiltered.
+	renumbered := gpu("ROCm1", testROCmDir, 8000)
+	renumbered.ID, renumbered.FilterID = "0", "1"
+
+	cuda := []ml.DeviceInfo{gpu("CUDA0", testCUDADir, 8000), gpu("CUDA1", testCUDADir, 8000)}
+	mixed := []ml.DeviceInfo{gpu("CUDA0", testCUDADir, 8000), gpu("Vulkan0", testVulkanDir, 8000)}
+
+	tests := []struct {
+		name    string
+		devices []ml.DeviceInfo
+		// listings is what each library directory lists; the others fail to list.
+		listings map[string][]ml.DeviceInfo
+		// runner is the free memory a loaded runner saw when it loaded.
+		runner  loadedRunner
+		wantMiB []uint64
+	}{
+		{
+			name:     "memory another process released",
+			devices:  cuda,
+			listings: map[string][]ml.DeviceInfo{testCUDADir: {gpu("CUDA0", "", 24000), gpu("CUDA1", "", 22000)}},
+			wantMiB:  []uint64{24000, 22000},
+		},
+		{
+			name:     "memory another process took",
+			devices:  cuda,
+			listings: map[string][]ml.DeviceInfo{testCUDADir: {gpu("CUDA0", "", 500), gpu("CUDA1", "", 8000)}},
+			wantMiB:  []uint64{500, 8000},
+		},
+		{
+			name:     "listing over a loaded runner's snapshot",
+			devices:  cuda,
+			listings: map[string][]ml.DeviceInfo{testCUDADir: {gpu("CUDA0", "", 24000), gpu("CUDA1", "", 22000)}},
+			runner:   loadedRunner{gpu("CUDA0", "", 6000), gpu("CUDA1", "", 6000)},
+			wantMiB:  []uint64{24000, 22000},
+		},
+		{
+			name:    "loaded runner when the listing fails",
+			devices: cuda,
+			runner:  loadedRunner{gpu("CUDA0", "", 6000), gpu("CUDA1", "", 6000)},
+			wantMiB: []uint64{6000, 6000},
+		},
+		{
+			name:    "old values when nothing reports",
+			devices: cuda,
+			wantMiB: []uint64{8000, 8000},
+		},
+		{
+			name:     "listing without a discovered device",
+			devices:  cuda,
+			listings: map[string][]ml.DeviceInfo{testCUDADir: {gpu("CUDA0", "", 24000)}},
+			wantMiB:  []uint64{8000, 8000},
+		},
+		{
+			name:     "listing with a resized device",
+			devices:  cuda,
+			listings: map[string][]ml.DeviceInfo{testCUDADir: {gpu("CUDA0", "", 24000), resized}},
+			wantMiB:  []uint64{8000, 8000},
+		},
+		{
+			name:     "listing with a replaced device",
+			devices:  cuda,
+			listings: map[string][]ml.DeviceInfo{testCUDADir: {gpu("CUDA0", "", 24000), replaced}},
+			wantMiB:  []uint64{8000, 8000},
+		},
+		{
+			name:     "listing with a repeated name",
+			devices:  cuda,
+			listings: map[string][]ml.DeviceInfo{testCUDADir: {gpu("CUDA0", "", 24000), gpu("CUDA1", "", 22000), gpu("CUDA1", "", 20000)}},
+			wantMiB:  []uint64{8000, 8000},
+		},
+		{
+			name:     "listing with a device bootstrap dropped",
+			devices:  cuda[1:],
+			listings: map[string][]ml.DeviceInfo{testCUDADir: {gpu("CUDA0", "", 24000), gpu("CUDA1", "", 22000)}},
+			wantMiB:  []uint64{22000},
+		},
+		{
+			name:     "device renumbered after bootstrap dropped another",
+			devices:  []ml.DeviceInfo{renumbered},
+			listings: map[string][]ml.DeviceInfo{testROCmDir: {gpu("ROCm0", "", 24000), gpu("ROCm1", "", 22000)}},
+			wantMiB:  []uint64{22000},
+		},
+		{
+			name:    "each directory from its own listing",
+			devices: mixed,
+			listings: map[string][]ml.DeviceInfo{
+				testCUDADir:   {gpu("CUDA0", "", 24000)},
+				testVulkanDir: {gpu("Vulkan0", "", 12000)},
+			},
+			wantMiB: []uint64{24000, 12000},
+		},
+		{
+			name:     "loaded runner only where the listing fails",
+			devices:  mixed,
+			listings: map[string][]ml.DeviceInfo{testCUDADir: {gpu("CUDA0", "", 24000)}},
+			runner:   loadedRunner{gpu("CUDA0", "", 6000), gpu("Vulkan0", "", 6000)},
+			wantMiB:  []uint64{24000, 6000},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setDiscovered(t, tt.devices)
+			var runners []ml.FilteredRunnerDiscovery
+			if tt.runner != nil {
+				runners = append(runners, tt.runner)
+			}
+			got := refreshedMiB(t, runners, func(_ context.Context, dirs []string, _ map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, error) {
+				listed, ok := tt.listings[dirs[len(dirs)-1]]
+				if !ok {
+					return nil, nil, errors.New("no devices listed")
+				}
+				return listed, nil, nil
+			})
+			if !slices.Equal(got, tt.wantMiB) {
+				t.Fatalf("free MiB = %v, want %v", got, tt.wantMiB)
+			}
+		})
+	}
+}
+
+func TestRefreshListsTheWayBootstrapDid(t *testing.T) {
+	metal := gpu("Metal", "", 8000)
+	metal.LibraryPath = []string{ml.LibOllamaPath}
+	metal.RunnerEnvOverrides = map[string]string{"GGML_METAL_TENSOR_DISABLE": "1"}
+
+	tests := []struct {
+		name     string
+		devices  []ml.DeviceInfo
+		wantDirs []string
+		wantEnv  map[string]string
+	}{
+		{
+			name: "nothing discovered",
+		},
+		{
+			name:     "library directory",
+			devices:  []ml.DeviceInfo{gpu("CUDA0", testCUDADir, 8000)},
+			wantDirs: []string{ml.LibOllamaPath, testCUDADir},
+		},
+		{
+			name:     "default directory with a runner override",
+			devices:  []ml.DeviceInfo{metal},
+			wantDirs: []string{ml.LibOllamaPath},
+			wantEnv:  metal.RunnerEnvOverrides,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setDiscovered(t, tt.devices)
+			var dirs []string
+			var env map[string]string
+			refreshedMiB(t, nil, func(_ context.Context, libDirs []string, extraEnvs map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, error) {
+				dirs, env = libDirs, extraEnvs
+				return nil, nil, errors.New("no devices listed")
+			})
+			if !slices.Equal(dirs, tt.wantDirs) {
+				t.Errorf("listed %v, want %v", dirs, tt.wantDirs)
+			}
+			if !maps.Equal(env, tt.wantEnv) {
+				t.Errorf("listed with %v, want %v", env, tt.wantEnv)
+			}
+		})
+	}
+}
+
+func TestRefreshMatchesWhatBootstrapParsed(t *testing.T) {
+	const (
+		bootstrap = "Available devices:\n" +
+			"  CUDA0: NVIDIA GeForce RTX 4090 (24564 MiB, 8000 MiB free)\n" +
+			"  CUDA1: NVIDIA GeForce RTX 4090 (24564 MiB, 8000 MiB free)\n"
+		later = "Available devices:\n" +
+			"  CUDA0: NVIDIA GeForce RTX 4090 (24564 MiB, 500 MiB free)\n" +
+			"  CUDA1: NVIDIA GeForce RTX 4090 (24564 MiB, 23592 MiB free)\n"
+	)
+	discovered := parseLlamaServerDevicesWithNative(bootstrap, "", []string{ml.LibOllamaPath, testCUDADir}, nil)
+	if len(discovered) != 2 {
+		t.Fatalf("bootstrap parsed %+v, want two devices", discovered)
+	}
+	setDiscovered(t, discovered)
+	got := refreshedMiB(t, nil, func(context.Context, []string, map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, error) {
+		return parseListedDevices(later), nil, nil
+	})
+	if want := []uint64{500, 23592}; !slices.Equal(got, want) {
+		t.Fatalf("free MiB = %v, want %v", got, want)
+	}
+}
+
+func TestRefreshReportsWhyAListingWentUnused(t *testing.T) {
+	unlisted := errors.New("no devices listed")
+	tests := []struct {
+		name   string
+		listed []ml.DeviceInfo
+		err    error
+		want   error
+	}{
+		{name: "used", listed: []ml.DeviceInfo{gpu("CUDA0", "", 24000)}},
+		{name: "failed", err: unlisted, want: unlisted},
+		{name: "changed", listed: []ml.DeviceInfo{gpu("CUDA1", "", 24000)}, want: errListingChanged},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setDiscovered(t, []ml.DeviceInfo{gpu("CUDA0", testCUDADir, 8000)})
+			deviceMu.Lock()
+			defer deviceMu.Unlock()
+			_, failure := refreshFromListings(t.Context(), func(context.Context, []string, map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, error) {
+				return tt.listed, nil, tt.err
+			})
+			if !errors.Is(failure, tt.want) {
+				t.Errorf("failure = %v, want %v", failure, tt.want)
+			}
+		})
+	}
+	t.Run("each directory", func(t *testing.T) {
+		setDiscovered(t, []ml.DeviceInfo{gpu("CUDA0", testCUDADir, 8000), gpu("Vulkan0", testVulkanDir, 8000)})
+		deviceMu.Lock()
+		defer deviceMu.Unlock()
+		_, failure := refreshFromListings(t.Context(), func(_ context.Context, dirs []string, _ map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, error) {
+			if slices.Contains(dirs, testCUDADir) {
+				return nil, nil, unlisted
+			}
+			return []ml.DeviceInfo{gpu("Vulkan1", "", 12000)}, nil, nil
+		})
+		if !errors.Is(failure, unlisted) || !errors.Is(failure, errListingChanged) {
+			t.Errorf("failure = %v, want both directories' reasons", failure)
+		}
+	})
 }

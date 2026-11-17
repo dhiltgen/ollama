@@ -363,18 +363,29 @@ func TestDecodeBlockDraft(t *testing.T) {
 // The real sampler callback must supply both the choice and its probability.
 type selectedBlockDraft struct{ *fakeBlockDraft }
 
-func (d *selectedBlockDraft) Select(_ *mlx.Array, logits *mlx.Array, _ *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array) {
+// Candidates pairs each row's unary winner with token 0.
+func (d *selectedBlockDraft) Candidates(hidden *mlx.Array) (ids, logits *mlx.Array) {
+	logits = d.Unembed(hidden)
 	n := logits.Dim(1)
-	unary := logits.Argmax(-1, false).AsType(mlx.DTypeInt32).Reshape(n, 1)
-	ids = unary.Concatenate(1, mlx.Zeros(mlx.DTypeInt32, n, 1))
+	winner := logits.Argmax(-1, false).AsType(mlx.DTypeInt32).Reshape(1, n, 1)
+	ids = winner.Concatenate(2, mlx.Zeros(mlx.DTypeInt32, 1, n, 1))
+	return ids, logits.TakeAlongAxis(ids, -1)
+}
+
+func (d *selectedBlockDraft) Select(_, ids, _, _ *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, outIDs, probs *mlx.Array) {
+	n := ids.Dim(1)
 	scores := mlx.BroadcastTo(mlx.FromValues([]float32{0, 2}, 1, 2), int32(n), 2)
-	tokens, probs = choose(ids, scores)
-	return tokens.Reshape(1, n), ids.Reshape(1, n, 2), probs.Reshape(1, n, 2)
+	tokens, probs = choose(ids.Reshape(n, 2), scores)
+	return tokens.Reshape(1, n), ids, probs.Reshape(1, n, 2)
 }
 
 type vocabularyBlockSelector struct{ *selectedBlockDraft }
 
-func (*vocabularyBlockSelector) Select(_ *mlx.Array, logits *mlx.Array, _ *mlx.Array, choose func(*mlx.Array, *mlx.Array) (*mlx.Array, *mlx.Array)) (tokens, ids, probs *mlx.Array) {
+func (d *vocabularyBlockSelector) Candidates(hidden *mlx.Array) (ids, logits *mlx.Array) {
+	return nil, d.Unembed(hidden)
+}
+
+func (*vocabularyBlockSelector) Select(_, _, logits, _ *mlx.Array, choose func(*mlx.Array, *mlx.Array) (*mlx.Array, *mlx.Array)) (tokens, ids, probs *mlx.Array) {
 	rows, vocab := logits.Dim(1), logits.Dim(2)
 	ids = mlx.BroadcastTo(mlx.Arange(0, float64(vocab), 1, mlx.DTypeInt32), int32(rows), int32(vocab))
 	tokens, probs = choose(ids, logits.Squeeze(0))
@@ -421,10 +432,15 @@ func (d *observeProposalRows) Unembed(h *mlx.Array) *mlx.Array {
 	return d.selectedBlockDraft.Unembed(h)
 }
 
-func (d *observeProposalRows) Select(hidden, logits, anchor *mlx.Array, choose func(*mlx.Array, *mlx.Array) (*mlx.Array, *mlx.Array)) (*mlx.Array, *mlx.Array, *mlx.Array) {
+func (d *observeProposalRows) Candidates(h *mlx.Array) (ids, logits *mlx.Array) {
+	d.unembed = h.Dim(1)
+	return d.selectedBlockDraft.Candidates(h)
+}
+
+func (d *observeProposalRows) Select(hidden, ids, logits, anchor *mlx.Array, choose func(*mlx.Array, *mlx.Array) (*mlx.Array, *mlx.Array)) (*mlx.Array, *mlx.Array, *mlx.Array) {
 	d.hidden = hidden.Dim(1)
 	d.logits = logits.Dim(1)
-	return d.selectedBlockDraft.Select(hidden, logits, anchor, choose)
+	return d.selectedBlockDraft.Select(hidden, ids, logits, anchor, choose)
 }
 
 type adaptiveBlockSelector struct{ *observeProposalRows }

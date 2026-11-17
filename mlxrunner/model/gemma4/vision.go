@@ -297,7 +297,8 @@ func (m *Model) encodeUnifiedImage(patches *mlx.Array, positions []int32, geom I
 }
 
 func (m *Model) visionLoaded() bool {
-	return m.VisionTower != nil || m.UnifiedEmbedder != nil
+	// A split rank that does not embed lays images out without the tower.
+	return m.VisionTower != nil || m.UnifiedEmbedder != nil || (m.Vision != nil && !m.Split.Encodes())
 }
 
 // visionRopeTables builds the per-axis rotation tables, shared by every

@@ -262,7 +262,9 @@ func (m *Model) loadVisionWeights(tensors map[string]*mlx.Array, linears model.L
 	return nil
 }
 
-func (m *Model) visionLoaded() bool { return m.VisionTower != nil }
+// visionLoaded reports whether the model takes images. A split loads the tower
+// only on the ranks that embed; the others lay images out without encoding.
+func (m *Model) visionLoaded() bool { return m.Vision != nil }
 
 // PrepareMedia implements model.MediaModel: preprocess each image segment,
 // splice its vision_start + pads + vision_end expansion, and precompute the

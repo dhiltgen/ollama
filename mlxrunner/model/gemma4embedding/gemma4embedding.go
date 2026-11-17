@@ -20,12 +20,14 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/model/gemma4"
+	"github.com/ollama/ollama/mlxrunner/model/placement"
 	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
 func init() {
 	model.Register("EmbeddingGemma2Model", newModel)
+	placement.RegisterLayerSplit("EmbeddingGemma2Model", false)
 }
 
 var _ model.Model = (*Model)(nil)
@@ -300,6 +302,8 @@ type DecoderLayer struct {
 // Model is the Gemma4Embedding text tower + embedding projection, with
 // optional vision/audio towers for the multimodal checkpoints.
 type Model struct {
+	model.Splittable
+
 	EmbedTokens         nn.EmbeddingLayer
 	Layers              []*DecoderLayer
 	Norm                *nn.RMSNorm
@@ -421,6 +425,9 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	}
 
 	for i := range tc.NumHiddenLayers {
+		if !m.Split.Owns(int(i)) {
+			continue
+		}
 		layerPrefix := fmt.Sprintf("%slayers.%d", prefix, i)
 		layer := &DecoderLayer{
 			LayerIdx:  i,
@@ -572,6 +579,9 @@ func (m *Model) precomputeScaledWeights() {
 		m.PerLayerProjNormWeight = m.PerLayerProjNorm.Weight
 	}
 	for _, l := range m.Layers {
+		if l == nil {
+			continue
+		}
 		l.InputNormScaled = l.InputNorm.Weight
 		l.PostAttnNormScaled = l.PostAttnNorm.Weight
 		l.PreFFNormScaled = l.PreFFNorm.Weight

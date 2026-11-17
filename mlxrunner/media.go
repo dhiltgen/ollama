@@ -76,6 +76,8 @@ type requestMedia struct {
 	// layout is the request's one-row Batch.Layout, shared by every batch
 	// like the manifest; nil when the model returned no layout.
 	layout []any
+	// encodes is false on a split rank that does not embed.
+	encodes bool
 }
 
 func (r *Runner) openMedia(request request) *requestMedia {
@@ -87,6 +89,7 @@ func (r *Runner) openMedia(request request) *requestMedia {
 		manifest: make([]batch.MediaItem, len(request.MediaItems)),
 		features: make([]*mlx.Array, len(request.MediaItems)),
 		scope:    mlx.NewScope(),
+		encodes:  r.split.Encodes(),
 	}
 	if len(request.MediaItems) > 0 {
 		m.model = r.Model.(model.MediaModel)
@@ -148,7 +151,11 @@ func (m *requestMedia) batchMedia(pos, n int) []batch.MediaItem {
 		if item.pos >= pos+n || item.pos+item.length <= pos {
 			continue
 		}
-		if m.features[i] == nil {
+		if !m.encodes {
+			// A split rank that does not embed lays the item out but never
+			// reads its features.
+			item.item.MediaData = nil
+		} else if m.features[i] == nil {
 			m.features[i] = mlx.ScopedArrays(func() []*mlx.Array {
 				data := mlx.FromValues(item.item.MediaData, item.item.Dims...)
 				return []*mlx.Array{m.model.EncodeMedia(item.item, data)}

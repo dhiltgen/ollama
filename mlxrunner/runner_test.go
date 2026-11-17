@@ -119,7 +119,7 @@ func TestLoadTensorsSkipsNamedTensors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mlxtest.Run(t, func(t *mlxtest.T) {
-				tensors, err := loadTensorsFromManifest(root, tc.skip)
+				tensors, err := loadTensorsFromManifest(root, tc.skip, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -134,6 +134,31 @@ func TestLoadTensorsSkipsNamedTensors(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A rank of a layer split loads only the tensor layers it wants.
+func TestLoadTensorsDeclinesTensorLayers(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	var layers []manifest.Layer
+	for i, name := range []string{"layers.0.weight", "layers.1.weight"} {
+		data := safetensors.NewTensorDataFromBytes(name, "F32", []int32{1}, binary.LittleEndian.AppendUint32(nil, math.Float32bits(float32(i))))
+		layer, err := manifest.NewLayer(safetensors.BuildPackedSafetensorsReader([]*safetensors.TensorData{data}), manifest.MediaTypeImageTensor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		layer.Name = name
+		layers = append(layers, layer)
+	}
+	root := &model.Root{Manifest: &manifest.Manifest{Layers: layers}}
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		tensors, err := loadTensorsFromManifest(root, nil, func(name string) bool { return name == "layers.1.weight" })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := slices.Sorted(maps.Keys(tensors)); !slices.Equal(got, []string{"layers.1.weight"}) {
+			t.Fatalf("loaded tensors = %v, want only layers.1.weight", got)
+		}
+	})
 }
 
 func TestRunnerCloseReleasesGenerationCache(t *testing.T) {

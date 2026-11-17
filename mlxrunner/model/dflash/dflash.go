@@ -114,6 +114,8 @@ type Model struct {
 	*Config
 
 	target draftTarget
+	// split is the target's tensor split when every rank drafts in step.
+	split *model.Split
 
 	tensorPrefix string
 
@@ -133,6 +135,8 @@ type Layer struct {
 	// DFlash2's convolutions around each sublayer; nil for DFlash, where they pass through.
 	AttentionConv *convolution
 	MLPConv       *convolution
+
+	split *model.Split
 }
 
 // Attention holds a q projection and a fused k|v projection: split
@@ -309,6 +313,11 @@ func newModel(root *model.Root, targetModel model.Model, ctxLayerNorm bool) (*Mo
 	if !ok {
 		return nil, fmt.Errorf("dflash draft is not supported with this target model")
 	}
+	if split := model.SplitOf(target); split.SharesHead() {
+		if err := canShard(cfg, split.Cut()); err != nil {
+			return nil, fmt.Errorf("dflash draft on a tensor split: %w: %w", err, model.ErrDraftUnsupported)
+		}
+	}
 
 	var trained struct {
 		NumTargetLayers int `json:"num_target_layers"`
@@ -325,17 +334,21 @@ func newModel(root *model.Root, targetModel model.Model, ctxLayerNorm bool) (*Mo
 	}
 
 	// The manifest can pair any draft with any target; probe the borrowed
-	// table and head (static shapes, nothing evaluated) to verify the fit.
-	emb := target.TokenEmbeddings(mlx.FromValues([]int32{0}, 1, 1))
-	if w := emb.Dim(2); w != int(cfg.HiddenSize) {
-		return nil, fmt.Errorf("dflash draft trained for hidden size %d, target has %d", cfg.HiddenSize, w)
-	}
-	vocab := target.RawLogits(emb).Dim(2)
-	if cfg.VocabSize > 0 && int(cfg.VocabSize) != vocab {
-		return nil, fmt.Errorf("dflash draft trained for a %d-token vocabulary, target has %d", cfg.VocabSize, vocab)
-	}
-	if cfg.MaskTokenID < 0 || int(cfg.MaskTokenID) >= vocab {
-		return nil, fmt.Errorf("dflash mask token %d outside the target's %d-token vocabulary", cfg.MaskTokenID, vocab)
+	// table and head (static shapes, nothing evaluated) to verify the fit. A
+	// split rank may hold neither; only the leader drafts, but every rank taps.
+	if emb := target.TokenEmbeddings(mlx.FromValues([]int32{0}, 1, 1)); emb != nil {
+		if w := emb.Dim(2); w != int(cfg.HiddenSize) {
+			return nil, fmt.Errorf("dflash draft trained for hidden size %d, target has %d", cfg.HiddenSize, w)
+		}
+		if logits := target.RawLogits(emb); logits != nil {
+			vocab := logits.Dim(2)
+			if cfg.VocabSize > 0 && int(cfg.VocabSize) != vocab {
+				return nil, fmt.Errorf("dflash draft trained for a %d-token vocabulary, target has %d", cfg.VocabSize, vocab)
+			}
+			if cfg.MaskTokenID < 0 || int(cfg.MaskTokenID) >= vocab {
+				return nil, fmt.Errorf("dflash mask token %d outside the target's %d-token vocabulary", cfg.MaskTokenID, vocab)
+			}
+		}
 	}
 	target.SetAuxHiddenLayers(cfg.TargetLayerIDs)
 
@@ -459,6 +472,11 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 			return fmt.Errorf("dflash layer %d: missing norm weights", i)
 		}
 		m.Layers[i] = layer
+	}
+	if split := model.SplitOf(m.target); split.SharesHead() {
+		if err := m.shard(split); err != nil {
+			return fmt.Errorf("%w: %w", err, model.ErrDraftUnsupported)
+		}
 	}
 	return nil
 }
@@ -609,8 +627,21 @@ func (m *Model) NewCaches() []cache.Cache {
 }
 
 func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
-	if m.LMHead != nil {
+	if m.split.SharesHead() {
+		return m.split.Gather(m.headShare(x))
+	}
+	return m.headShare(x)
+}
+
+// headShare is this rank's vocabulary share of x's logits when every rank
+// drafts in step, cut as Split.TopK and Gather expect, and all of them
+// otherwise.
+func (m *Model) headShare(x *mlx.Array) *mlx.Array {
+	switch {
+	case m.LMHead != nil:
 		return m.LMHead.Forward(x)
+	case m.split.SharesHead():
+		return m.target.(model.SharedHead).RawLogitsShare(x)
 	}
 	return m.target.RawLogits(x)
 }
@@ -679,10 +710,10 @@ func (m *Model) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, a
 
 func (l *Layer) Forward(x, ctxK, ctxV *mlx.Array, c cache.Layer, bb *batch.Batch, positions *mlx.Array, mask nn.AttentionMask, B, L int32, cfg *Config) *mlx.Array {
 	h, kernel := l.AttentionConv.prepare(l.InputNorm.Forward(x, cfg.RMSNormEps))
-	h = l.Attention.Forward(h, ctxK, ctxV, c, bb, positions, mask, B, L, cfg)
+	h = l.split.Reduce(l.Attention.Forward(h, ctxK, ctxV, c, bb, positions, mask, B, L, cfg))
 	x = x.Add(l.AttentionConv.finish(h, kernel))
 	h, kernel = l.MLPConv.prepare(l.PostAttnNorm.Forward(x, cfg.RMSNormEps))
-	return x.Add(l.MLPConv.finish(l.MLP.Forward(h), kernel))
+	return x.Add(l.MLPConv.finish(l.split.Reduce(l.MLP.Forward(h)), kernel))
 }
 
 // contextKV projects feature rows into the layer's context K/V.

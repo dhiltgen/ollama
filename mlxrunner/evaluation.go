@@ -2,7 +2,6 @@ package mlxrunner
 
 import (
 	"context"
-	"log/slog"
 
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
@@ -16,8 +15,24 @@ type activeEvaluation struct {
 	state   *evaluationState
 }
 
-func (r *Runner) scheduleEvaluation(ctx context.Context, tokens []int32, items []mediaItem, open func(*batchSlot, []*prefixCache) (*evaluationState, error)) error {
-	request := &evaluationRequest{ctx: ctx, tokens: tokens, items: items, open: open, done: make(chan error, 1)}
+// evaluationWire is an evaluation as a split's leader sends it to the other
+// ranks, which prepare the same input and run the same forwards.
+type evaluationWire struct {
+	Embed *embeddingRequest `json:",omitempty"`
+	Score *scoreWire        `json:",omitempty"`
+}
+
+// scoreWire is one row of a score request.
+type scoreWire struct {
+	Tokens     []int32
+	Prefix     int
+	Candidates []int32
+}
+
+// scheduleEvaluation queues an evaluation. wire describes it to a split's other
+// ranks; an evaluation without one cannot run on a split.
+func (r *Runner) scheduleEvaluation(ctx context.Context, tokens []int32, items []mediaItem, wire *evaluationWire, open func(*batchSlot, []*prefixCache) (*evaluationState, error)) error {
+	request := &evaluationRequest{ctx: ctx, tokens: tokens, items: items, wire: wire, open: open, done: make(chan error, 1)}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -28,11 +43,9 @@ func (r *Runner) scheduleEvaluation(ctx context.Context, tokens []int32, items [
 	return <-request.done
 }
 
+// admitEvaluation opens an evaluation in slot index. A caller that leaves is
+// noticed when a round is planned, so every rank of a split admits alike.
 func (s *batchScheduler) admitEvaluation(request *evaluationRequest, index int) {
-	if err := request.ctx.Err(); err != nil {
-		request.reject(err)
-		return
-	}
 	slot := s.slots[index]
 	if slot == nil {
 		slot = &batchSlot{id: index}
@@ -50,20 +63,18 @@ func (s *batchScheduler) admitEvaluation(request *evaluationRequest, index int) 
 		return
 	}
 	slot.evaluation = &activeEvaluation{request: request, state: p}
-	if event, ok := s.chooseRestore(slot); ok {
-		if err := s.startRestore(event); err == nil {
-			return
-		} else {
-			slog.Debug("KV disk restore missed; recomputing", "error", err)
-		}
-	}
-	if p.session != nil {
+	if p.session != nil && !s.resume(slot) {
 		p.preparePrefill()
 	}
 }
 
 func (s *batchScheduler) finishEvaluation(slot *batchSlot, err error) {
 	p := slot.evaluation
+	if err == nil {
+		// Every rank ran the evaluation to its end; a caller who left still
+		// gets no result.
+		err = p.request.ctx.Err()
+	}
 	s.keepScratch = p.state.keepScratch && err == nil
 	p.state.close()
 	if err == nil {
@@ -90,7 +101,7 @@ func (s *batchScheduler) stepEvaluation(slot *batchSlot) {
 		s.wholeForward(rows)
 		return
 	}
-	done, err := slot.evaluation.state.step(slot.evaluation.request.ctx)
+	done, err := slot.evaluation.state.step()
 	if done || err != nil {
 		s.finishEvaluation(slot, err)
 	}
@@ -100,12 +111,19 @@ func (s *batchScheduler) stepEvaluation(slot *batchSlot) {
 // worker. No MLX array crosses back to the handler. Cacheless models consume whole rows;
 // causal models retain prefix reuse and yield between prompt chunks.
 func (r *Runner) forwardHidden(ctx context.Context, input *model.PreparedRequest, segments []model.Segment, consume func(*mlx.Array) error) (int, error) {
+	return r.forwardHiddenWire(ctx, input, segments, nil, consume)
+}
+
+// forwardHiddenWire is forwardHidden with the evaluation's description for a
+// split's other ranks. A model's own Scorer reads out through forwardHidden,
+// with no wire form, so such a model cannot split.
+func (r *Runner) forwardHiddenWire(ctx context.Context, input *model.PreparedRequest, segments []model.Segment, wire *evaluationWire, consume func(*mlx.Array) error) (int, error) {
 	items, err := bindItems(input, segments)
 	if err != nil {
 		return 0, err
 	}
 	var evaluation *evaluationState
-	err = r.scheduleEvaluation(ctx, input.Tokens, items, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
+	err = r.scheduleEvaluation(ctx, input.Tokens, items, wire, func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
 		p := r.openEvaluation(slot, input, items, consume, peers...)
 		p.keepScratch = true
 		evaluation = p
@@ -122,11 +140,12 @@ func (r *Runner) openEvaluation(slot *batchSlot, input *model.PreparedRequest, i
 	p := &evaluationState{r: r, input: input, consume: consume}
 	p.media = r.openMedia(request{Tokens: input.Tokens, MediaItems: items, Layout: input.Layout})
 	if slot.scoreCache == nil {
-		cs := r.Model.NewCaches()
+		cs := r.split.Caches(r.Model.NewCaches())
 		if len(cs) > 0 {
 			slot.scoreHidden = cache.NewHiddenCache()
 			slot.scoreCache = newPrefixCache(append(cs, slot.scoreHidden))
 			slot.scoreCache.limitBytes = r.snapshotLimit()
+			slot.scoreCache.ranks = r.cacheRanks()
 		}
 	}
 	if slot.scoreCache != nil {
@@ -156,10 +175,7 @@ func (p *evaluationState) preparePrefill() {
 	p.media.free(p.position)
 }
 
-func (p *evaluationState) step(ctx context.Context) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
+func (p *evaluationState) step() (bool, error) {
 	if p.session == nil {
 		b := p.inputBatch(0, len(p.input.Tokens))
 		out := mlx.ScopedArrays(func() []*mlx.Array {
@@ -170,25 +186,23 @@ func (p *evaluationState) step(ctx context.Context) (bool, error) {
 	}
 	if p.position < len(p.input.Tokens) {
 		n := p.media.extendChunk(p.position, min(prefillChunkSize(), len(p.input.Tokens)-p.position), len(p.input.Tokens))
-		mlx.Scoped(func() {
+		h := mlx.ScopedArrays(func() []*mlx.Array {
 			h, _ := p.r.Model.Forward(p.inputBatch(p.position, n), cache.Layers(p.session.caches[:len(p.session.caches)-1]))
-			p.hidden.Append(h)
-		})
+			return []*mlx.Array{h}
+		})[0]
+		p.hidden.Append(h)
 		var state []*mlx.Array
 		for _, c := range p.session.caches {
 			if c != nil {
 				state = append(state, c.State()...)
 			}
 		}
-		mlx.Eval(state...)
+		mlx.Eval(p.r.joinRanks(state, h)...)
 		p.position += n
 		p.media.free(p.position)
 	}
 	if p.position < len(p.input.Tokens) {
 		return false, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
 	}
 	return true, p.consume(p.hidden.State()[0])
 }
@@ -228,11 +242,7 @@ func (s *batchScheduler) wholeForward(slots []*batchSlot) {
 	})[0]
 	for i, slot := range slots {
 		p := slot.evaluation.state
-		err := slot.evaluation.request.ctx.Err()
-		if err == nil {
-			err = p.consume(hidden.Slice(mlx.Slice(i, i+1), mlx.Slice(0, len(p.input.Tokens)), mlx.Slice()))
-		}
-		s.finishEvaluation(slot, err)
+		s.finishEvaluation(slot, p.consume(hidden.Slice(mlx.Slice(i, i+1), mlx.Slice(0, len(p.input.Tokens)), mlx.Slice())))
 	}
 }
 
@@ -246,7 +256,7 @@ func (s *batchScheduler) wholeForwardSlots(first *batchSlot) []*batchSlot {
 	slots := []*batchSlot{first}
 	length := len(p.input.Tokens)
 	for _, slot := range s.slots {
-		if slot == nil || slot == first || slot.evaluation == nil || slot.evaluation.request.ctx.Err() != nil {
+		if slot == nil || slot == first || slot.evaluation == nil {
 			continue
 		}
 		other := slot.evaluation.state
@@ -290,7 +300,7 @@ func (s *batchScheduler) cachedForwardSlots(first *batchSlot) ([]*batchSlot, int
 	slots := []*batchSlot{first}
 	n := min(prefillChunkSize(), len(p.input.Tokens)-p.position)
 	for _, slot := range s.slots {
-		if slot == nil || slot == first || slot.evaluation == nil || slot.evaluation.request.ctx.Err() != nil {
+		if slot == nil || slot == first || slot.evaluation == nil {
 			continue
 		}
 		other := slot.evaluation.state
@@ -353,17 +363,13 @@ func (s *batchScheduler) cachedForward(slots []*batchSlot, n int) {
 			}
 		}
 	}
-	mlx.Eval(state...)
+	mlx.Eval(s.r.joinRanks(state, hidden)...)
 	for _, slot := range slots {
 		p := slot.evaluation.state
 		p.position += n
 		p.media.free(p.position)
-		err := slot.evaluation.request.ctx.Err()
-		if err == nil && p.position == len(p.input.Tokens) {
-			err = p.consume(p.hidden.State()[0])
-		}
-		if err != nil || p.position == len(p.input.Tokens) {
-			s.finishEvaluation(slot, err)
+		if p.position == len(p.input.Tokens) {
+			s.finishEvaluation(slot, p.consume(p.hidden.State()[0]))
 		}
 	}
 }

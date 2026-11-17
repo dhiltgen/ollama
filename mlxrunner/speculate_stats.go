@@ -46,7 +46,8 @@ func (s *specStats) depthOverTime() string {
 }
 
 func (s *speculationSession) logStats() {
-	if !s.enabled {
+	// A split's other ranks keep the leader's verdicts, so only it reports.
+	if !s.enabled || s.spec.r.follows() {
 		return
 	}
 	acceptance := 0.0

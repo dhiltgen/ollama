@@ -259,6 +259,13 @@ func TestResolveTensorPathLayout(t *testing.T) {
 			wantContainer: "model.language_model.",
 			wantModel:     "",
 		},
+		{
+			// A split's middle ranks hold no embedding, only the final norm.
+			name:          "norm only",
+			key:           "model.language_model.norm.weight",
+			wantContainer: "model.language_model.",
+			wantModel:     "",
+		},
 	}
 
 	for _, tt := range tests {

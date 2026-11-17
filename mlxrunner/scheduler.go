@@ -2,11 +2,13 @@ package mlxrunner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
 	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
@@ -49,7 +51,11 @@ func (slot *batchSlot) activeCache() *prefixCache {
 }
 
 type batchRequest struct {
-	request   request
+	request request
+	// ctx is the request's context without its caller's cancellation, which
+	// a round applies instead, so every rank of a split stops it in the same
+	// round.
+	ctx       context.Context //nolint:containedctx // Carries the request's values through its rounds.
 	session   *cacheSession
 	media     *requestMedia
 	spec      *speculationSession
@@ -60,6 +66,9 @@ type batchRequest struct {
 	responses []CompletionResponse
 	finished  bool
 	restore   *checkpointRestore
+	// admittedConstrained marks a grammar-constrained request during the
+	// round that admits it, before any round has observed its compile.
+	admittedConstrained bool
 
 	// Captured before waiting for grammar compilation.
 	promptEval time.Duration
@@ -74,6 +83,10 @@ type batchScheduler struct {
 	snapshotWorkspace int64
 	snapshotTimer     *time.Timer
 	memory            memoryObserver
+	// releases are the idle slots, numbered as cacheSlots, whose saved state a
+	// split's leader proposes the next round release, last at releaseAsked.
+	releases     []int
+	releaseAsked time.Time
 }
 
 // memoryObserver samples host memory for history retention. Tests substitute
@@ -81,6 +94,43 @@ type batchScheduler struct {
 type memoryObserver interface {
 	Read() (discover.MemoryHeadroom, error)
 	Close()
+}
+
+// round is what one scheduler iteration decides from what a single process
+// observes: requests arriving, callers leaving, readers falling behind,
+// grammars compiling or failing, and what its disk holds. The scheduler plans
+// a round, then applies it. A split's leader also sends it to the other ranks,
+// which apply the same rounds in the same order, so every rank runs the same
+// forwards on the same caches.
+type round struct {
+	// Admit holds the admitted completions as their callers sent them, for
+	// the other ranks of a split; requests holds them prepared, in order.
+	Admit    []CompletionRequest `json:",omitempty"`
+	requests []request
+	// Evaluate holds the admitted evaluations as the other ranks of a split
+	// rebuild them; pending holds them, and speech, ready to admit, in order.
+	Evaluate []evaluationWire `json:",omitempty"`
+	pending  []queuedRequest
+	// Release names idle cache slots, numbered as cacheSlots, whose state the
+	// leader has saved to disk; those every rank has saved leave memory.
+	Release []int `json:",omitempty"`
+
+	Cancel     []int       `json:",omitempty"` // slots whose caller left
+	CancelEval []int       `json:",omitempty"` // evaluation slots whose caller left
+	Fail       []slotError `json:",omitempty"` // slots whose grammar failed
+	Free       []int       `json:",omitempty"` // finished slots whose reader took every response
+	Blocked    []int       `json:",omitempty"` // slots whose reader has not taken every response
+	Waiting    []int       `json:",omitempty"` // prefilled slots whose grammar is still compiling
+
+	// flushed reports responses delivered while planning, which is progress.
+	flushed bool
+	// trim asks this process to reclaim memory when the round admits nothing.
+	trim bool
+}
+
+type slotError struct {
+	Slot  int
+	Error api.StatusError
 }
 
 type draftBatchSize struct {
@@ -115,7 +165,9 @@ func (b *batchDrafting) begin(slots []*batchSlot) *depthController {
 	block := false
 	for i, slot := range slots {
 		req := slot.request
-		if req.spec == nil || req.spec.fixedDepth {
+		// A split's steered sessions learn too: its leader's controller picks
+		// the batch's depth within their fixed plan.
+		if req.spec == nil || req.spec.fixedDepth && req.spec.steer == nil {
 			b.reset()
 			return nil
 		}
@@ -196,9 +248,9 @@ func (r *Runner) onMLX(ctx context.Context, f func() error) error {
 	return f()
 }
 
-// stop is a local shutdown request. A follower can leave it nil and use ctx
-// for the leader round stream's lifetime instead. Only the top of a round
-// accepts local shutdown; an in-flight forward completes as one unit.
+// stop is a local shutdown request, accepted only at the top of a round so an
+// in-flight forward completes as one unit. A split's other ranks pass nil and
+// run until their leader ends its round stream.
 func (r *Runner) runBatchRequests(ctx context.Context, stop <-chan struct{}) error {
 	s := &batchScheduler{r: r, slots: make([]*batchSlot, max(1, r.parallel))}
 	defer func() {
@@ -219,7 +271,7 @@ func (r *Runner) runBatchRequests(ctx context.Context, stop <-chan struct{}) err
 					}
 					if slot.request != nil {
 						s.finish(slot, context.Canceled)
-						close(slot.request.request.Responses)
+						s.release(slot)
 					}
 					if slot.evaluation != nil {
 						s.finishEvaluation(slot, context.Canceled)
@@ -233,8 +285,9 @@ func (r *Runner) runBatchRequests(ctx context.Context, stop <-chan struct{}) err
 		})
 		// Completed idle state must survive until its queued checkpoint is
 		// published. Drain outside the worker: flush dispatches staging onto it.
-		stop, cancel := context.WithTimeout(context.Background(), checkpointShutdownTimeout)
-		if err := r.flushCheckpoints(stop); err != nil {
+		// Each rank of a split drains its own writes.
+		drain, cancel := context.WithTimeout(context.Background(), checkpointShutdownTimeout)
+		if err := r.flushCheckpoints(drain); err != nil {
 			slog.Debug("KV checkpoint drain incomplete at shutdown", "error", err)
 		}
 		cancel()
@@ -255,87 +308,64 @@ func (r *Runner) runBatchRequests(ctx context.Context, stop <-chan struct{}) err
 			return nil
 		})
 	})
+	if r.control != nil {
+		// End the round stream before the cleanup above: the other ranks join
+		// its collectives once their stream ends.
+		defer r.control.close()
+	}
 	slog.Info("MLX request scheduler", "parallel", r.parallel, "drafting", "shared-verification", "attention", "per-request")
-rounds:
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-stop:
-			return context.Canceled
-		default:
-		}
-		snapshotChanged := false
-		var pending queuedRequest
-		var incoming chan queuedRequest
-		active := false
-		for _, slot := range s.slots {
-			if slot == nil || !slot.busy() {
-				incoming = r.Requests
-			} else {
-				active = true
-			}
-		}
-		var maintenance <-chan time.Time
-		if s.snapshotTimer != nil {
-			maintenance = s.snapshotTimer.C
-		}
-		if !active {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-stop:
-				continue rounds
-			case pending = <-incoming:
-			case <-r.checkpoints.wake():
-			case <-r.checkpoints.timer():
-			case <-maintenance:
-				snapshotChanged = true
-			}
+		var rd *round
+		var err error
+		if r.follows() {
+			rd, err = r.control.receive(ctx, r.checkpoints.wake(), s.checkpointTimer())
 		} else {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-stop:
-				continue rounds
-			case pending = <-incoming:
-			case <-maintenance:
-				snapshotChanged = true
-			default:
+			rd, err = s.plan(ctx, stop)
+		}
+		if errors.Is(err, errSplitEnded) {
+			// The leader stopped; so does this rank.
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if rd == nil {
+			// Only this rank's disk writes advanced: no forward runs.
+			if err := r.onMLX(ctx, func() error {
+				mlx.Scoped(s.maintainCheckpoints)
+				return nil
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+		if !r.follows() && r.control != nil {
+			if err := r.control.send(rd); err != nil {
+				rd.reject(err)
+				return err
 			}
 		}
 		progressed := false
-		err := r.onMLX(ctx, func() error {
+		applyCtx := ctx
+		if r.control != nil {
+			// Every rank applies a round once sent, or the others would wait
+			// in its collectives.
+			applyCtx = context.WithoutCancel(ctx)
+		}
+		err = r.onMLX(applyCtx, func() error {
 			measure := false
 			var before, peak int
 			mlx.Scoped(func() {
-				admitted := false
-				if pending != nil {
-					if _, generation := pending.(request); generation && !active {
-						mlx.ResetPeakMemory()
-					}
-					admitted = s.admit(pending)
-					progressed = true
-				}
-				// Coalesce already waiting callers without delaying the first one.
-				// Admission trims with the incoming prefix in view. Do not let a
-				// simultaneous timer wake discard it before lookup.
-				admitted = s.admitPending() || admitted
-				if snapshotChanged && !admitted {
-					s.trimSnapshots(nil, -1)
-				}
-				step := func() {
-					worked := s.step()
-					progressed = progressed || worked
-					caches := s.cacheSlots()
-					r.checkpoints.release(caches, r.checkpoints.maintain(caches))
+				apply := func() {
+					progressed = s.apply(rd)
+					s.maintainCheckpoints()
 				}
 				measure = s.hasPrefixCache() && s.memory != nil
 				if measure {
 					before = mlx.ActiveMemory()
-					peak = mlx.MeasurePeakMemory(step)
+					peak = mlx.MeasurePeakMemory(apply)
 				} else {
-					step()
+					apply()
 				}
 			})
 			if measure {
@@ -345,10 +375,8 @@ rounds:
 			}
 			// Release unused allocator buffers after the round's temporaries
 			// are freed, once all responses have drained.
-			for _, slot := range s.slots {
-				if slot != nil && slot.busy() {
-					return nil
-				}
+			if s.busy() {
+				return nil
 			}
 			if s.keepScratch && mlx.MetalIsAvailable() {
 				mlx.DefaultStream().Synchronize()
@@ -360,31 +388,317 @@ rounds:
 			return nil
 		})
 		if err != nil {
-			// Dispatch failed before admission; no slot owns this request yet.
-			if pending != nil {
-				pending.reject(err)
-			}
+			// Dispatch failed before admission; no slot owns these requests yet.
+			rd.reject(err)
 			return err
 		}
-		if active && !progressed {
+		if !progressed && !r.follows() && s.busy() {
 			// Only backpressure or a grammar compile can leave an admitted request
 			// idle. This bounded wait also notices cancellation without GPU work.
-			// With no active request, the loop already waits for work or disk I/O.
+			// With no active request, planning already waits for work or disk I/O.
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-stop:
-				continue rounds
 			case <-time.After(2 * time.Millisecond):
 			}
 		}
 	}
 }
 
-func (s *batchScheduler) admit(pending queuedRequest) bool {
-	if err := pending.context().Err(); err != nil {
+// plan decides the next round: what observe notes, the idle slots to release,
+// and the requests to take. With nothing to do it waits for a request, disk
+// I/O or memory pressure; then it takes those already waiting, as many as the
+// round leaves slots free, without delaying the first.
+func (s *batchScheduler) plan(ctx context.Context, stop <-chan struct{}) (*round, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-stop:
+		return nil, context.Canceled
+	default:
+	}
+	rd := s.observe()
+	rd.Release, s.releases = s.releases, nil
+	free := s.freeAfter(rd)
+	var maintenance <-chan time.Time
+	if s.snapshotTimer != nil {
+		maintenance = s.snapshotTimer.C
+	}
+	if free == len(s.slots) && rd.quiet() {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-stop:
+			return nil, context.Canceled
+		case req := <-s.r.Requests:
+			s.take(rd, req)
+		case <-s.r.checkpoints.wake():
+		case <-s.checkpointTimer():
+		case <-maintenance:
+			rd.trim = true
+		}
+	} else {
+		select {
+		case <-maintenance:
+			rd.trim = true
+		default:
+		}
+	}
+	for len(rd.requests)+len(rd.pending) < free {
+		select {
+		case req := <-s.r.Requests:
+			s.take(rd, req)
+			continue
+		default:
+		}
+		break
+	}
+	return rd, nil
+}
+
+// observe delivers what each request has produced, then notes what changed:
+// callers that left, readers still behind, and grammars compiling or failed.
+func (s *batchScheduler) observe() *round {
+	rd := &round{}
+	for _, slot := range s.slots {
+		if slot != nil && slot.evaluation != nil && slot.evaluation.request.ctx.Err() != nil {
+			rd.CancelEval = append(rd.CancelEval, slot.id)
+		}
+		if slot == nil || slot.request == nil {
+			continue
+		}
+		req := slot.request
+		if req.request.Ctx.Err() != nil {
+			// The caller left, so whatever it has not read goes nowhere.
+			rd.Cancel = append(rd.Cancel, slot.id)
+			continue
+		}
+		rd.flushed = req.deliver() || rd.flushed
+		if req.finished {
+			if len(req.responses) == 0 {
+				rd.Free = append(rd.Free, slot.id)
+			}
+			continue
+		}
+		if len(req.responses) > 0 {
+			rd.Blocked = append(rd.Blocked, slot.id)
+		}
+		if err := req.failure(); err != nil {
+			rd.Fail = append(rd.Fail, slotError{Slot: slot.id, Error: *completionStatusError(err)})
+		} else if req.compiling() {
+			rd.Waiting = append(rd.Waiting, slot.id)
+		}
+	}
+	return rd
+}
+
+// take adds a request to the round unless its caller has already left. A
+// split's other ranks rebuild evaluations from their wire form; speech never
+// reaches a split (unsplitOnly).
+func (s *batchScheduler) take(rd *round, pending queuedRequest) {
+	if eval, ok := pending.(*evaluationRequest); ok {
+		if err := eval.ctx.Err(); err != nil {
+			eval.reject(err)
+			return
+		}
+		if s.r.control != nil {
+			if eval.wire == nil {
+				eval.reject(errors.New("an evaluation without a wire form cannot run on a split"))
+				return
+			}
+			rd.Evaluate = append(rd.Evaluate, *eval.wire)
+		}
+	}
+	req, generation := pending.(request)
+	if !generation {
+		rd.pending = append(rd.pending, pending)
+		return
+	}
+	if err := req.Ctx.Err(); err != nil {
+		req.reject(err)
+		return
+	}
+	req.constrained = constrained(req.CompletionRequest)
+	rd.requests = append(rd.requests, req)
+	rd.Admit = append(rd.Admit, req.CompletionRequest)
+}
+
+// reject releases the round's requests when it cannot be applied.
+func (rd *round) reject(err error) {
+	for _, req := range rd.requests {
+		if req.Responses != nil {
+			req.reject(err)
+		}
+	}
+	for _, pending := range rd.pending {
 		pending.reject(err)
+	}
+	rd.requests, rd.pending = nil, nil
+}
+
+// quiet reports whether the round changes nothing on its own.
+func (rd *round) quiet() bool {
+	return !rd.flushed && len(rd.Cancel) == 0 && len(rd.CancelEval) == 0 && len(rd.Fail) == 0 && len(rd.Free) == 0 && len(rd.Release) == 0
+}
+
+// constrained reports whether a grammar constrains a completion, judged as
+// Prepare does. Every rank judges the wire copy: an absent format crosses to
+// the other ranks as null, and followers drop the format they never apply.
+func constrained(c CompletionRequest) bool {
+	source, err := parseGrammar(c.Format)
+	return err != nil || source != ""
+}
+
+// freeAfter counts the slots free once the round ends its requests.
+func (s *batchScheduler) freeAfter(rd *round) int {
+	free := 0
+	for _, slot := range s.slots {
+		ending := slot != nil && (slot.request != nil && (slices.Contains(rd.Cancel, slot.id) || slices.Contains(rd.Free, slot.id)) ||
+			slot.evaluation != nil && slices.Contains(rd.CancelEval, slot.id))
+		if slot == nil || !slot.busy() || ending {
+			free++
+		}
+	}
+	return free
+}
+
+// busy reports whether any slot holds work.
+func (s *batchScheduler) busy() bool {
+	for _, slot := range s.slots {
+		if slot != nil && slot.busy() {
+			return true
+		}
+	}
+	return false
+}
+
+// deliver sends the request's pending responses until its reader stops
+// taking them, and reports whether it sent any.
+func (req *batchRequest) deliver() bool {
+	sent := false
+	for len(req.responses) > 0 {
+		select {
+		case req.request.Responses <- req.responses[0]:
+			req.responses = req.responses[1:]
+			sent = true
+		default:
+			return sent
+		}
+	}
+	return sent
+}
+
+// failure is the request's grammar failure, which only the process holding
+// the grammar sees: a failed compile, or a decoder's deferred grammar fault.
+func (req *batchRequest) failure() error {
+	if c := req.request.Grammar; c != nil && req.prefill != nil {
+		select {
+		case <-c.done:
+			if _, err := c.resolve(req.ctx); err != nil {
+				return err
+			}
+		default:
+		}
+	}
+	switch d := req.decoder.(type) {
+	case *pipelinedDecoder:
+		return d.err
+	case *speculativeDecoder:
+		if d.inner != nil {
+			return d.inner.err
+		}
+	}
+	return nil
+}
+
+// compiling reports whether a prefilling request's grammar is still compiling.
+func (req *batchRequest) compiling() bool {
+	c := req.request.Grammar
+	if c == nil || req.prefill == nil {
 		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// apply runs a round: it ends and frees the slots the round names, releases
+// the idle state it names, admits its requests, then advances restore,
+// prefill, evaluation, speech and decode.
+func (s *batchScheduler) apply(rd *round) bool {
+	progressed := rd.flushed
+	for _, id := range rd.CancelEval {
+		s.finishEvaluation(s.slots[id], context.Canceled)
+		progressed = true
+	}
+	for _, id := range rd.Cancel {
+		slot := s.slots[id]
+		s.finish(slot, context.Canceled)
+		s.release(slot)
+		progressed = true
+	}
+	for _, f := range rd.Fail {
+		s.finish(s.slots[f.Slot], f.Error)
+		progressed = true
+	}
+	for _, id := range rd.Free {
+		s.release(s.slots[id])
+		progressed = true
+	}
+	if len(rd.Release) > 0 {
+		s.releaseIdle(rd.Release)
+		progressed = true
+	}
+	admitted := s.admitRound(rd)
+	// Admission trims with the incoming prefix in view. Do not let a
+	// simultaneous timer wake discard it before lookup.
+	if rd.trim && !admitted {
+		s.trimSnapshots(nil, -1)
+	}
+	progressed = admitted || progressed
+	progressed = s.advance(rd) || progressed
+	for _, slot := range s.slots {
+		if slot == nil || slot.request == nil {
+			continue
+		}
+		slot.request.admittedConstrained = false
+		if s.r.follows() {
+			// No caller reads a follower's responses.
+			slot.request.responses = nil
+		}
+	}
+	return progressed
+}
+
+// admitRound gives the round's requests their slots, in order, and reports
+// whether it admitted any.
+func (s *batchScheduler) admitRound(rd *round) bool {
+	admitted := false
+	for _, req := range rd.requests {
+		if !s.busy() {
+			mlx.ResetPeakMemory()
+		}
+		admitted = s.admit(req) || admitted
+	}
+	for _, pending := range rd.pending {
+		admitted = s.admit(pending) || admitted
+	}
+	return admitted
+}
+
+// admit places a request in the slot selectSlot picks. A runner alone rejects
+// a caller who has already left; a split admits what its round names on every
+// rank and cancels such a caller in the next round.
+func (s *batchScheduler) admit(pending queuedRequest) bool {
+	if s.r.distributed == nil {
+		if err := pending.context().Err(); err != nil {
+			pending.reject(err)
+			return false
+		}
 	}
 	// Choose the destination before trimming so retention uses the same local
 	// cache and peer-checkpoint rules as the request that follows.
@@ -408,8 +722,18 @@ func (s *batchScheduler) admit(pending queuedRequest) bool {
 	return true
 }
 
+// release returns a finished slot to the pool, closing its responses on the
+// rank that took its request.
+func (s *batchScheduler) release(slot *batchSlot) {
+	if responses := slot.request.request.Responses; responses != nil {
+		close(responses)
+	}
+	slot.request = nil
+}
+
 // Generation prefers the longest local match; other requests use the first
 // available slot. A completed response still draining to its reader is busy.
+// Every rank of a split holds the same tries and picks the same slot.
 func (s *batchScheduler) selectSlot(pending queuedRequest) int {
 	var keys []uint32
 	req, generation := pending.(request)
@@ -436,9 +760,11 @@ func (s *batchScheduler) selectSlot(pending queuedRequest) int {
 
 func (s *batchScheduler) admitGeneration(request request, best int) {
 	s.keepScratch = false
-	if err := request.Ctx.Err(); err != nil {
-		request.reject(err)
-		return
+	if s.r.distributed == nil {
+		if err := request.Ctx.Err(); err != nil {
+			request.reject(err)
+			return
+		}
 	}
 	slot := s.slots[best]
 	if slot == nil {
@@ -446,7 +772,7 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 		s.slots[best] = slot
 	}
 	if slot.cache == nil {
-		targets := s.r.Model.NewCaches()
+		targets := s.r.split.Caches(s.r.Model.NewCaches())
 		var draft []cache.Cache
 		if s.r.spec != nil {
 			draft = newDraftCaches(s.r.spec.draft)
@@ -455,13 +781,16 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 		slot.cache = newPrefixCache(slices.Concat(targets, draft))
 		_, slot.cache.alignPrefill = s.r.Model.(snapshotAlignedPrefill)
 		slot.cache.limitBytes = s.r.snapshotLimit()
+		slot.cache.ranks = s.r.cacheRanks()
 		if s.r.spec != nil {
-			slot.speculation = newSpeculation(s.r, slot.id, s.r.spec.draft, targets, draft)
+			slot.speculation = s.r.newSlotSpeculation(slot.id, targets, draft)
 			slot.cache.draftLookahead = s.r.cache.draftLookahead
 		}
-		s.slots[best] = slot
 	}
-	req := &batchRequest{request: request}
+	req := &batchRequest{request: request, ctx: context.Background(), admittedConstrained: request.constrained}
+	if request.Ctx != nil {
+		req.ctx = context.WithoutCancel(request.Ctx)
+	}
 	var peers []*prefixCache
 	for _, other := range s.slots {
 		if other != nil && other != slot && other.cache != nil {
@@ -470,14 +799,123 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 	}
 	req.session = slot.cache.begin(request.Tokens, request.MediaItems, peers...)
 	slot.request = req
-	if event, ok := s.chooseRestore(slot); ok {
-		if err := s.startRestore(event); err == nil {
-			return
-		} else {
-			slog.Debug("KV disk restore missed; recomputing", "error", err)
+	if !s.resume(slot) {
+		s.startPrefill(slot)
+	}
+}
+
+// resume starts restoring an admitted slot's prompt from a saved checkpoint
+// and reports whether it did; otherwise the caller begins its prompt work.
+func (s *batchScheduler) resume(slot *batchSlot) bool {
+	if s.r.distributed != nil {
+		return s.resumeSplit(slot)
+	}
+	event, ok := s.chooseRestore(slot)
+	if !ok {
+		return false
+	}
+	if err := s.startRestore(event); err != nil {
+		slog.Debug("KV disk restore missed; recomputing", "error", err)
+		return false
+	}
+	return true
+}
+
+// resumeSplit restores a split's admitted slot from the checkpoint its leader
+// finds, reading each rank's layers at once. Ranks read their own disks, so
+// they resume only if all of them read it; otherwise all begin the prompt from
+// what their tries hold, as after a failed restore. It reports whether the
+// slot's prompt work has begun.
+func (s *batchScheduler) resumeSplit(slot *batchSlot) bool {
+	tokens := 0
+	if !s.r.follows() {
+		if event, ok := s.chooseRestore(slot); ok {
+			tokens = event.Tokens
 		}
 	}
-	s.startPrefill(slot)
+	if tokens = s.r.leaderInt(tokens); tokens == 0 {
+		return false
+	}
+	index := 2 * slot.id
+	c := slot.cache
+	if slot.evaluation != nil {
+		index, c = index+1, slot.scoreCache
+	}
+	read := false
+	if err := s.startRestore(checkpointRestoreStart{Slot: index, Tokens: tokens}); err == nil {
+		event, _ := s.restoreProgress(slot)
+		read = event.Restored
+	} else {
+		slog.Debug("KV disk restore missed; recomputing", "error", err)
+		c.freeAll()
+		c.activePath = []*trieNode{c.root}
+	}
+	if err := s.finishRestore(checkpointRestoreFinished{Slot: index, Restored: s.r.everyRank(read)}); err != nil {
+		if slot.evaluation != nil {
+			s.finishEvaluation(slot, err)
+		} else {
+			s.finish(slot, err)
+		}
+	}
+	return true
+}
+
+// splitCheckpointInterval paces a split's disk upkeep. Its ranks release idle
+// state only on the leader's proposal, so a due release would otherwise wake
+// them at once, round after round, until every rank has saved it.
+const splitCheckpointInterval = time.Second
+
+// checkpointTimer is when this rank's disk upkeep next needs it: on a split,
+// at most once a splitCheckpointInterval while any is due. I/O completions
+// still wake it at once.
+func (s *batchScheduler) checkpointTimer() <-chan time.Time {
+	timer := s.r.checkpoints.timer()
+	if timer != nil && s.r.control != nil {
+		return time.After(splitCheckpointInterval)
+	}
+	return timer
+}
+
+// maintainCheckpoints advances this rank's disk writes. A runner alone
+// releases the idle state they made restorable; a split's leader proposes it
+// for the next round, at most once an interval while other ranks still write,
+// and the other ranks wait for that.
+func (s *batchScheduler) maintainCheckpoints() {
+	p := s.r.checkpoints
+	if p == nil {
+		return
+	}
+	caches := s.cacheSlots()
+	release := p.maintain(caches)
+	switch {
+	case s.r.control == nil:
+		p.release(caches, release)
+	case !s.r.follows() && len(release) > 0 && time.Since(s.releaseAsked) >= splitCheckpointInterval:
+		s.releases, s.releaseAsked = release, time.Now()
+	}
+}
+
+// releaseIdle releases those of a split leader's proposed idle slots that
+// every rank has saved. A slot a rank is still saving waits for the leader to
+// propose it again; one a rank cannot save stays in memory.
+func (s *batchScheduler) releaseIdle(proposed []int) {
+	caches := s.cacheSlots()
+	states := make([]int, len(proposed))
+	for i, index := range proposed {
+		states[i] = s.r.checkpoints.releaseState(caches, index)
+	}
+	states = s.r.leastEach(states)
+	var agreed, kept []int
+	for i, index := range proposed {
+		switch states[i] {
+		case releaseSaved:
+			agreed = append(agreed, index)
+		case releaseNever:
+			kept = append(kept, index)
+		}
+	}
+	s.r.checkpoints.release(caches, agreed)
+	s.r.checkpoints.keep(caches, kept)
 }
 
 // A checkpoint is identified by a prefix of the already admitted request, not
@@ -564,6 +1002,9 @@ func (s *batchScheduler) restoreProgress(slot *batchSlot) (checkpointRestoreFini
 	return checkpointRestoreFinished{Slot: index, Restored: err == nil}, done
 }
 
+// finishRestore applies one completion for a slot's restore, then begins its
+// prompt work. A caller who left is noticed by the next round, alike on every
+// rank of a split.
 func (s *batchScheduler) finishRestore(event checkpointRestoreFinished) error {
 	slot := s.slots[event.Slot/2]
 	var p *checkpointRestore
@@ -581,19 +1022,12 @@ func (s *batchScheduler) finishRestore(event checkpointRestoreFinished) error {
 	if event.Slot%2 != 0 {
 		evaluation := slot.evaluation.state
 		evaluation.restore = nil
-		if err := slot.evaluation.request.ctx.Err(); err != nil {
-			return err
-		}
 		evaluation.session = slot.scoreCache.beginScore(evaluation.input.Tokens, evaluation.session.items)
 		evaluation.preparePrefill()
 		return nil
 	}
 	req := slot.request
 	req.restore = nil
-	if err := req.request.Ctx.Err(); err != nil {
-		s.finish(slot, err)
-		return nil
-	}
 	req.session = slot.cache.begin(req.request.Tokens, req.request.MediaItems)
 	s.startPrefill(slot)
 	return nil
@@ -622,8 +1056,7 @@ func (s *batchScheduler) finish(slot *batchSlot, err error) {
 		}
 		req.decoder.close()
 	} else if req.prefill != nil {
-		p := req.prefill
-		req.spec.settle(mlx.FromValues(p.session.remaining[p.processed:p.processed+1], 1))
+		req.prefill.stop()
 	}
 	if req.output != nil {
 		s.r.Sampler.Remove(slot.id)
@@ -638,7 +1071,7 @@ func (s *batchScheduler) finish(slot *batchSlot, err error) {
 			s.r.checkpoints.completed(req.session)
 		}
 	}
-	if slog.Default().Enabled(req.request.Ctx, logutil.LevelTrace) {
+	if slog.Default().Enabled(req.ctx, logutil.LevelTrace) {
 		slot.cache.dumpTree()
 	}
 	req.media.close()
@@ -652,43 +1085,13 @@ func (s *batchScheduler) finish(slot *batchSlot, err error) {
 	slog.Debug("MLX batch request finished", "slot", slot.id, "memory", mlx.Memory{})
 }
 
-func (s *batchScheduler) step() bool {
+// advance runs restore, prefill, evaluation, speech and decode under the
+// round's decisions.
+func (s *batchScheduler) advance(rd *round) bool {
 	progressed := false
-	for _, slot := range s.slots {
-		if slot == nil || slot.request == nil {
-			continue
-		}
-		req := slot.request
-		if err := req.request.Ctx.Err(); err != nil {
-			s.finish(slot, err)
-			req.responses = nil
-		}
-		for len(req.responses) > 0 {
-			select {
-			case req.request.Responses <- req.responses[0]:
-				req.responses = req.responses[1:]
-				progressed = true
-			default:
-				goto blocked
-			}
-		}
-	blocked:
-		if req.finished && len(req.responses) == 0 {
-			close(req.request.Responses)
-			slot.request = nil
-			progressed = true
-		}
-	}
-	for _, slot := range s.slots {
-		if slot != nil && slot.evaluation != nil {
-			if err := slot.evaluation.request.ctx.Err(); err != nil {
-				s.finishEvaluation(slot, err)
-				progressed = true
-			}
-		}
-	}
-	// At most one generation prompt chunk or scoring/embedding forward per decode round.
-	// Rotate across both kinds so neither can starve the other.
+	// At most one generation prompt chunk, disk restore step or
+	// scoring/embedding forward per decode round. Rotate across both kinds so
+	// neither can starve the other.
 	for n := range len(s.slots) {
 		i := (s.nextPrefill + n) % len(s.slots)
 		slot := s.slots[i]
@@ -714,9 +1117,9 @@ func (s *batchScheduler) step() bool {
 		}
 		req := slot.request
 		s.drafting.interrupt()
-		before := req.prefill.processed
-		ready, err := req.prefill.step(req.request.Ctx)
-		progressed = progressed || req.prefill.processed != before
+		before := req.prefill.progress()
+		ready, err := req.prefill.step()
+		progressed = progressed || req.prefill.progress() != before
 		s.nextPrefill = (i + 1) % len(s.slots)
 		if err != nil {
 			s.finish(slot, err)
@@ -726,20 +1129,14 @@ func (s *batchScheduler) step() bool {
 			if req.promptEval == 0 {
 				req.promptEval = time.Since(req.prefill.started)
 			}
-			// Compilation runs concurrently; do not block the MLX worker waiting on it.
-			compiled := true
-			if c := req.request.Grammar; c != nil {
-				select {
-				case <-c.done:
-				default:
-					compiled = false
-				}
-			}
-			if !compiled {
+			// Compilation runs concurrently; do not block the MLX worker waiting
+			// on it. A round only learns a compile's state for the slots it
+			// observed, so a constrained request waits out its admission round.
+			if slices.Contains(rd.Waiting, slot.id) || req.admittedConstrained {
 				break
 			}
 			progressed = true
-			req.grammar, err = req.request.Grammar.resolve(req.request.Ctx)
+			req.grammar, err = req.request.Grammar.resolve(req.ctx)
 			if err != nil {
 				s.finish(slot, err)
 				break
@@ -770,7 +1167,8 @@ func (s *batchScheduler) step() bool {
 			continue
 		}
 		active++
-		if slot.request.prefill == nil && slot.request.restore == nil && len(slot.request.responses) == 0 {
+		req := slot.request
+		if req.prefill == nil && req.restore == nil && !slices.Contains(rd.Blocked, slot.id) {
 			ready = append(ready, slot)
 		}
 	}
@@ -827,6 +1225,15 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 		rounds []draftRound
 	}
 	controller := s.drafting.begin(ready)
+	depth := 0
+	if controller != nil {
+		depth = controller.scheduled
+		if s.r.distributed != nil {
+			// Each rank times rounds on its own clock; the leader's picks the
+			// batch's depth for all of them.
+			depth = s.r.leaderInt(depth)
+		}
+	}
 	var groups []group
 	var plain []*batchSlot
 	for _, slot := range ready {
@@ -836,7 +1243,7 @@ func (s *batchScheduler) decode(ready []*batchSlot, active int) error {
 		if ok {
 			limit = d.s.limit
 			if controller != nil && d.s.enabled {
-				limit = controller.scheduled
+				limit = depth
 			}
 		}
 		if !ok || limit == 0 {
@@ -952,7 +1359,7 @@ func (s *batchScheduler) decodePlain(ready []*batchSlot) error {
 	tokens := mlx.Concatenate(ids, 0).Reshape(len(slots), 1)
 	b := &batch.Batch{InputIDs: tokens, SeqOffsets: offsets, SeqQueryLens: lengths, Layout: layout}
 	hidden, aux := s.r.Model.Forward(b, layers)
-	logits := s.r.Model.Unembed(hidden)
+	logits := s.r.unembed(hidden)
 	constrained := false
 	for i, d := range decoders {
 		if d.spec != nil {
@@ -968,7 +1375,7 @@ func (s *batchScheduler) decodePlain(ready []*batchSlot) error {
 		}
 		logits = mlx.Concatenate(rows, 0)
 	}
-	next := s.r.Sampler.Sample(slotIDs, logits.Squeeze(1))
+	next := s.r.sampleTokens(slotIDs, logits.Squeeze(1))
 	arrays := next.Arrays()
 	for _, layer := range layers {
 		if layer != nil {
@@ -1000,25 +1407,6 @@ func sampleRow(result sample.Result, row int) sample.Result {
 		return a.Slice(mlx.Slice(row, row+1), mlx.Slice())
 	}
 	return sample.Result{Token: result.Token.Slice(mlx.Slice(row, row+1)), Logprob: slice(result.Logprob), TopTokens: slice(result.TopTokens), TopLogprobs: slice(result.TopLogprobs)}
-}
-
-func (s *batchScheduler) admitPending() bool {
-	admitted := false
-	free := 0
-	for _, slot := range s.slots {
-		if slot == nil || !slot.busy() {
-			free++
-		}
-	}
-	for range free {
-		select {
-		case request := <-s.r.Requests:
-			admitted = s.admit(request) || admitted
-		default:
-			return admitted
-		}
-	}
-	return admitted
 }
 
 // New slots use the last successful observation or its failure fallback.

@@ -4,6 +4,7 @@ package discover
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os/exec"
 	"path/filepath"
@@ -269,115 +270,162 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 			return append([]ml.DeviceInfo{}, devices...)
 		}
 
-		slog.Debug("refreshing free memory")
-		updated := make([]bool, len(devices))
-		allDone := func() bool {
-			allDone := true
-			for _, done := range updated {
-				if !done {
-					allDone = false
-					break
-				}
-			}
-			return allDone
-		}
-
-		// First try to use existing runners to refresh VRAM since they're already
-		// active on GPU(s)
-		for _, runner := range runners {
-			if runner == nil {
-				continue
-			}
-			deviceIDs := runner.GetActiveDeviceIDs()
-			if len(deviceIDs) == 0 {
-				// Skip this runner since it doesn't have active GPU devices
-				continue
-			}
-
-			// Check to see if this runner is active on any devices that need a refresh
-			skip := true
-		devCheck:
-			for _, dev := range deviceIDs {
-				for i := range devices {
-					if dev == devices[i].DeviceID {
-						if !updated[i] {
-							skip = false
-							break devCheck
-						}
-					}
-				}
-			}
-			if skip {
-				continue
-			}
-
-			// Typical refresh on existing runner is ~500ms but allow longer if the system
-			// is under stress before giving up and using stale data.
-			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
-			start := time.Now()
-			updatedDevices := runner.GetDeviceInfos(ctx)
-			slog.Debug("existing runner discovery took", "duration", time.Since(start))
-			for _, u := range updatedDevices {
-				for i := range devices {
-					if u.DeviceID == devices[i].DeviceID {
-						updated[i] = true
-						devices[i].FreeMemory = u.FreeMemory
-						break
-					}
-				}
-			}
-			// Short circuit if we've updated all the devices
-			if allDone() {
-				break
-			}
-		}
-		if !allDone() {
-			slog.Debug("unable to refresh all GPUs with existing runners, performing bootstrap discovery")
-
-			// Bootstrapping may take longer in some cases (AMD windows), but we
-			// would rather use stale free data to get the model running sooner
-			rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
-
-			// Apply any device filters to avoid re-discovering unsupported devices
-			// and keep remapped IDs aligned.
-			devFilter := ml.GetDevicesEnv(devices)
-
-			for dir := range libDirs {
-				updatedDevices := bootstrapDevicesWithMetalRetry(rctx, ctx, 3*time.Second, []string{ml.LibOllamaPath, dir}, devFilter)
-				for _, u := range updatedDevices {
-					for i := range devices {
-						if sameRefreshDevice(u, devices[i]) {
-							updated[i] = true
-							devices[i].FreeMemory = u.FreeMemory
-							break
-						}
-					}
-					// TODO - consider evaluating if new devices have appeared (e.g. hotplug)
-				}
-				if allDone() {
-					break
-				}
-			}
-			if !allDone() {
-				slog.Warn("unable to refresh free memory, using old values")
-			}
-		}
+		refreshFreeMemory(ctx, runners, llamaServerListDevices)
 	}
 
 	return append([]ml.DeviceInfo{}, devices...)
 }
 
-func sameRefreshDevice(updated, existing ml.DeviceInfo) bool {
-	if updated.Library != existing.Library {
-		return false
+// deviceLister lists the devices a set of library directories can use, with
+// their current free memory.
+type deviceLister func(ctx context.Context, libDirs []string, extraEnvs map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, error)
+
+// refreshFreeMemory updates the discovered devices' free memory. The caller
+// holds deviceMu.
+func refreshFreeMemory(ctx context.Context, runners []ml.FilteredRunnerDiscovery, list deviceLister) {
+	slog.Debug("refreshing free memory")
+	// A listing sees what every process holds now. A runner only knows what was
+	// free when it loaded.
+	updated, failure := refreshFromListings(ctx, list)
+	allDone := func() bool {
+		allDone := true
+		for _, done := range updated {
+			if !done {
+				allDone = false
+				break
+			}
+		}
+		return allDone
 	}
-	if updated.PCIID != "" && existing.PCIID != "" {
-		return strings.EqualFold(updated.PCIID, existing.PCIID)
+
+	// Existing runners cover the devices a listing could not refresh
+	for _, runner := range runners {
+		if runner == nil {
+			continue
+		}
+		deviceIDs := runner.GetActiveDeviceIDs()
+		if len(deviceIDs) == 0 {
+			// Skip this runner since it doesn't have active GPU devices
+			continue
+		}
+
+		// Check to see if this runner is active on any devices that need a refresh
+		skip := true
+	devCheck:
+		for _, dev := range deviceIDs {
+			for i := range devices {
+				if dev == devices[i].DeviceID {
+					if !updated[i] {
+						skip = false
+						break devCheck
+					}
+				}
+			}
+		}
+		if skip {
+			continue
+		}
+
+		// Typical refresh on existing runner is ~500ms but allow longer if the system
+		// is under stress before giving up and using stale data.
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		start := time.Now()
+		updatedDevices := runner.GetDeviceInfos(ctx)
+		slog.Debug("existing runner discovery took", "duration", time.Since(start))
+		for _, u := range updatedDevices {
+			for i := range devices {
+				if u.DeviceID == devices[i].DeviceID {
+					if !updated[i] {
+						updated[i] = true
+						devices[i].FreeMemory = u.FreeMemory
+					}
+					break
+				}
+			}
+		}
+		// Short circuit if we've updated all the devices
+		if allDone() {
+			break
+		}
 	}
-	return updated.DeviceID == existing.DeviceID
+	if !allDone() {
+		slog.Warn("unable to refresh free memory, using old values", "error", failure)
+	}
 }
+
+// refreshFromListings updates free memory from one device listing per library
+// directory, run the way bootstrap listed it, and reports which devices it
+// refreshed and why a listing went unused. Devices are matched by name, so a
+// listing is used only if it shows every device discovered in its directory
+// unchanged.
+func refreshFromListings(ctx context.Context, list deviceLister) (updated []bool, failure error) {
+	updated = make([]bool, len(devices))
+
+	// We would rather use stale free data to get the model running sooner
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	for dir := range libDirs {
+		dirs := []string{ml.LibOllamaPath}
+		if dir != "" {
+			dirs = append(dirs, dir)
+		}
+		var discovered []int
+		var envs map[string]string
+		for i, dev := range devices {
+			if len(dev.LibraryPath) == 0 || dev.LibraryPath[len(dev.LibraryPath)-1] != dirs[len(dirs)-1] {
+				continue
+			}
+			discovered = append(discovered, i)
+			for k, v := range dev.RunnerEnvOverrides {
+				if envs == nil {
+					envs = make(map[string]string)
+				}
+				envs[k] = v
+			}
+		}
+		if len(discovered) == 0 {
+			continue
+		}
+
+		start := time.Now()
+		// The watchdog keeps a listing that cannot be killed from holding the refresh
+		listed, status, err := runBootstrapDevicesWithStatusWatchdog(ctx, dirs, normalizeDiscoveryEnv(dirs, envs), list)
+		slog.Debug("device listing took", "duration", time.Since(start), "OLLAMA_LIBRARY_PATH", dirs)
+		if err != nil {
+			slog.Debug("unable to list devices", "OLLAMA_LIBRARY_PATH", dirs, "error", err, "detail", lastDiscoveryStatusError(status))
+			failure = errors.Join(failure, err)
+			continue
+		}
+
+		byName := make(map[string]ml.DeviceInfo, len(listed))
+		for _, dev := range listed {
+			byName[dev.Name] = dev
+		}
+		unchanged := len(byName) == len(listed)
+		for _, i := range discovered {
+			dev, ok := byName[devices[i].Name]
+			if !ok || dev.Description != devices[i].Description || dev.TotalMemory != devices[i].TotalMemory {
+				unchanged = false
+				break
+			}
+		}
+		if !unchanged {
+			// TODO - consider evaluating if new devices have appeared (e.g. hotplug)
+			slog.Debug("device listing does not match the discovered devices", "OLLAMA_LIBRARY_PATH", dirs)
+			failure = errors.Join(failure, errListingChanged)
+			continue
+		}
+		for _, i := range discovered {
+			devices[i].FreeMemory = byName[devices[i].Name].FreeMemory
+			updated[i] = true
+		}
+	}
+	return updated, failure
+}
+
+var errListingChanged = errors.New("device listing does not match the discovered devices")
 
 func filterIntegratedGPUs(devices []ml.DeviceInfo) []ml.DeviceInfo {
 	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {

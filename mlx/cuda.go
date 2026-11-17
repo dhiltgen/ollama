@@ -190,3 +190,18 @@ func CheckCUDADeviceSupport() error {
 	}
 	return nil
 }
+
+// CUDACapabilitySupported reports whether this MLX build contains code for a
+// CUDA device of compute capability major.minor, as CheckCUDADeviceSupport
+// judges a runner's device. It touches no device, so the server can ask before
+// choosing a GPU.
+func CUDACapabilitySupported(major, minor int) (bool, error) {
+	targets, err := cudaCompilationTargets()
+	if err != nil {
+		return false, fmt.Errorf("get MLX CUDA compilation targets: %w", err)
+	}
+	if len(targets) == 0 {
+		return false, nil
+	}
+	return cudaArchitectureSupported(fmt.Sprintf("sm_%d%d", major, minor), targets)
+}

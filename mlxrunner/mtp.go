@@ -325,13 +325,22 @@ func (d *mtpDraftSession) propose(current *mlx.Array, maxTokens int) *draftCandi
 			// Unembed only the row being sampled, never the batch.
 			stepLogits := spec.draft.Unembed(hidden).Squeeze(1)
 			lastHidden = auxHidden
-			// The chain's earlier drafts ride along as the row's history, so
-			// penalties shape proposals the same way they shape validation.
-			dist := r.Sampler.Distribution(spec.slotID, stepLogits, prefix)
-			nextToken := r.Sampler.SampleDistribution(spec.slotID, dist)
+			var nextToken *mlx.Array
+			if spec.lockstep && r.follows() {
+				// The leader samples; its token reaches every rank in a sum.
+				nextToken = shareTokens(r.distributed, nil, stepLogits, stepLogits.Dim(0))
+			} else {
+				// The chain's earlier drafts ride along as the row's history, so
+				// penalties shape proposals the same way they shape validation.
+				dist := r.Sampler.Distribution(spec.slotID, stepLogits, prefix)
+				nextToken = r.Sampler.SampleDistribution(spec.slotID, dist)
+				if spec.lockstep {
+					nextToken = shareTokens(r.distributed, nextToken, nil)
+				}
+				draftDists = append(draftDists, dist)
+			}
 
 			lastToken = nextToken.ExpandDims(-1)
-			draftDists = append(draftDists, dist)
 			if prefix == nil {
 				prefix = lastToken
 			} else {
