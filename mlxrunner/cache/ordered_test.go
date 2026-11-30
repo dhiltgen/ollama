@@ -270,7 +270,7 @@ func TestOrderedSnapshotOwnsItsWindow(t *testing.T) {
 			k := mlx.Zeros(mlx.DTypeBFloat16, 1, 8, 1, 128)
 			c.Update(newKVBatch(0, 1), k, k)
 			// Serving evaluates the buffer before the prefix cache saves it.
-			mlx.Eval(c.keys, c.values)
+			mlx.Eval(kvArrays(c.keys, c.values)...)
 			snap = c.Snapshot(0)
 			capacity = c.keys.Dim(2)
 			c.Free()

@@ -169,9 +169,9 @@ func TestKVLazySnapshotCopiedOutOnOverwrite(t *testing.T) {
 		if snap.keys == nil {
 			t.Fatal("lazy snapshot was not copied out before the overwriting write")
 		}
-		mlx.Eval(snap.keys, snap.values)
-		keys := snap.keys.Floats()
-		vals := snap.values.Floats()
+		mlx.Eval(kvArrays(snap.keys, snap.values)...)
+		keys := snap.keys[0].Floats()
+		vals := snap.values[0].Floats()
 		for l := range snap.toOffset - snap.fromOffset {
 			wantK := float32(snap.fromOffset + l)
 			if got := keys[l*D]; got != wantK {
@@ -201,8 +201,8 @@ func TestKVLazySnapshotCopiedOutOnFree(t *testing.T) {
 		if snap.keys == nil {
 			t.Fatal("lazy snapshot was not copied out on Free")
 		}
-		mlx.Eval(snap.keys)
-		if got := firstKeyAt(snap.keys, 0, D); got != 5 {
+		mlx.Eval(snap.keys...)
+		if got := firstKeyAt(snap.keys[0], 0, D); got != 5 {
 			t.Fatalf("snapshot[0] key = %v, want 5 (data preserved through Free)", got)
 		}
 		snap.Close()
@@ -283,9 +283,9 @@ func TestKVLazySnapshotSurvivesPathSwitch(t *testing.T) {
 		if leaf.keys == nil {
 			t.Fatal("leaf lazy snapshot was not copied out during page-in")
 		}
-		mlx.Eval(leaf.keys)
+		mlx.Eval(leaf.keys...)
 		// leaf covers [4,10): its keys are the original positions 4..9.
-		keys := leaf.keys.Floats()
+		keys := leaf.keys[0].Floats()
 		for l := range leaf.toOffset - leaf.fromOffset {
 			if got, want := keys[l*D], float32(leaf.fromOffset+l); got != want {
 				t.Fatalf("paged-out leaf key[%d] = %v, want %v (original path data)", l, got, want)
@@ -528,7 +528,7 @@ func TestRotatingRestoreWriteCopiesOwnedSnapshot(t *testing.T) {
 			t.Fatalf("write retained %d extra bytes, want at least the %d-byte live copy", delta, snapshot.Size())
 		}
 		saved := snapshot.(*rotatingSnapshot)
-		for i, got := range saved.keys.Floats() {
+		for i, got := range saved.keys[0].Floats() {
 			if want := float32(i / width % tokens); got != want {
 				t.Fatalf("snapshot key[%d]=%v, want %v", i, got, want)
 			}
@@ -571,7 +571,7 @@ func TestKVCacheCopyBytesAfterRewind(t *testing.T) {
 		if growth < want {
 			t.Fatalf("write grew by %d, want at least the %d-byte retained buffer", growth, want)
 		}
-		for i, got := range snapshot.keys.Floats() {
+		for i, got := range snapshot.keys[0].Floats() {
 			if want := float32(i / 4 % 256); got != want {
 				t.Fatalf("snapshot[%d]=%v want %v", i, got, want)
 			}

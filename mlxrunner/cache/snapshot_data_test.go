@@ -9,6 +9,7 @@ import (
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
+	"github.com/ollama/ollama/mlxrunner/nn"
 )
 
 // persistedData crosses the actual file/JSON boundary, so the tests exercise
@@ -173,6 +174,129 @@ func TestPersistedRotatingWindow(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestPersistedQuantizedKV(t *testing.T) {
+	kinds := []struct {
+		name     string
+		newCache func() Cache
+	}{
+		{"full", func() Cache { return NewKVCache() }},
+		{"rotating", func() Cache { return NewRotatingKVCache(8) }},
+	}
+	for _, f := range kvFormats {
+		for _, kind := range kinds {
+			t.Run(f.name+"/"+kind.name, func(t *testing.T) {
+				dir := t.TempDir()
+				mlxtest.Run(t, func(t *mlxtest.T) {
+					skipUnlessSupported(t, f.q)
+					mlx.Scoped(func() {
+						p := newKVPair(t, f.q, kind.newCache)
+						defer p.free()
+						p.write(12)
+						snap := p.got.Snapshot(0)
+						data := persistedData(t, dir, p.got.(SnapshotCodec).SnapshotData(snap))
+						snap.Close()
+						if _, ok := parseKVFormat(data.Format); !ok || len(data.Arrays) != 2*planeCount(f.q) {
+							t.Fatalf("format %q with %d arrays does not describe the planes", data.Format, len(data.Arrays))
+						}
+
+						install := func(q nn.KVQuantization, d SnapshotData) (Cache, bool) {
+							c := kind.newCache()
+							pinQuantization([]Cache{c}, q)
+							return c, c.(SnapshotCodec).RestoreData(d, p.got.Offset())
+						}
+						// The oracle is the 16-bit reference through the same
+						// persistence, which also trims a window to its tail.
+						refSnap := p.ref.Snapshot(0)
+						dense := persistedData(t, dir, p.ref.(SnapshotCodec).SnapshotData(refSnap))
+						refSnap.Close()
+						ref, ok := install(nn.KVQuantization{}, dense)
+						defer ref.Free()
+						if !ok || dense.Format != "" {
+							t.Fatalf("16-bit restore failed or carried format %q", dense.Format)
+						}
+						restored, ok := install(f.q, data)
+						defer restored.Free()
+						if !ok {
+							t.Fatal("restore into a cache with the same storage failed")
+						}
+						compareCacheState(t, "restored", p.kq, p.vq, restored, ref)
+
+						unquantized, ok := install(nn.KVQuantization{}, data)
+						defer unquantized.Free()
+						if ok {
+							t.Fatal("a 16-bit cache took quantized planes")
+						}
+						quantized, ok := install(f.q, dense)
+						defer quantized.Free()
+						if ok {
+							t.Fatal("a quantized cache took 16-bit planes")
+						}
+						short := data
+						short.Arrays = data.Arrays[:len(data.Arrays)-1]
+						truncated, ok := install(f.q, short)
+						defer truncated.Free()
+						if ok {
+							t.Fatal("restored a plane set missing an array")
+						}
+						if f.q.Mode == "affine" {
+							// Same mode, other width: the stored record carries
+							// bits, so a cache pinned to the other width misses.
+							other := nn.KVQuantization{Mode: "affine", GroupSize: 64, Bits: 4}
+							if f.q.Bits == 4 {
+								other.Bits = 8
+							}
+							width, ok := install(other, data)
+							defer width.Free()
+							if ok {
+								t.Fatalf("an affine %d-bit cache took affine %d-bit planes", other.Bits, f.q.Bits)
+							}
+						}
+					})
+				})
+			})
+		}
+	}
+}
+
+// TestPersistedKVUnquantizedFallback covers a configured type that cannot split
+// a model's head dim: the cache stores 16-bit, so persistence must carry that
+// layout and a cache with the same configuration must take it back.
+func TestPersistedKVUnquantizedFallback(t *testing.T) {
+	const dim, L = 48, 3
+	q := kvFormats[0].q
+	dir := t.TempDir()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			source := NewKVCache()
+			defer source.Free()
+			pinQuantization([]Cache{source}, q)
+			values := make([]float32, kvTestHeads*L*dim)
+			for i := range values {
+				values[i] = float32(1 + i%5)
+			}
+			keys := mlx.FromValues(values, 1, kvTestHeads, L, dim).AsType(kvTestDType)
+			source.Update(newKVBatch(0, L), keys, keys)
+			if source.quant.keys.Enabled() {
+				t.Fatalf("head dim %d quantized; want the 16-bit fallback", dim)
+			}
+			snap := source.Snapshot(0)
+			data := persistedData(t, dir, source.SnapshotData(snap))
+			snap.Close()
+			if data.Format != "" {
+				t.Fatalf("fallback exported format %q, want the 16-bit layout", data.Format)
+			}
+
+			restored := NewKVCache()
+			defer restored.Free()
+			pinQuantization([]Cache{restored}, q)
+			if !restored.RestoreData(data, L) {
+				t.Fatal("a cache with the same configuration rejected its 16-bit planes")
+			}
+			sameValues(t, "restored keys", restored.State()[0], keys)
+		})
+	})
 }
 
 func TestPersistedRecurrentAndHiddenState(t *testing.T) {

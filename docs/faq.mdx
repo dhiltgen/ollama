@@ -407,6 +407,14 @@ The currently available K/V cache quantization types are:
 - `q8_0` - 8-bit quantization, uses approximately 1/2 the memory of `f16` with a very small loss in precision, this usually has no noticeable impact on the model's quality (recommended if not using f16).
 - `q4_0` - 4-bit quantization, uses approximately 1/4 the memory of `f16` with a small-medium loss in precision that may be more noticeable at higher context sizes.
 
+Models that run on the MLX engine (Apple silicon) quantize their K/V cache with the same setting and do not need Flash Attention enabled. `q8_0` and `q4_0` store 8-bit and 4-bit values with a scale and offset per group of 64, and these additional types are available for MLX models only:
+
+- `mxfp8` - 8-bit floating point, about 1/2 the memory of `f16`, with a precision loss close to `q8_0`.
+- `nvfp4` - 4-bit floating point, about 1/4 the memory of `f16`, with a precision loss close to `q4_0`.
+- `mxfp4` - 4-bit floating point, about 1/4 the memory of `f16`, with the largest precision loss of these types.
+
+On MLX every attention cache is quantized, including sliding-window caches and the cache of a model's built-in draft head. A quantized cache reads less memory for each generated token, so generation can be faster at long context sizes on machines with limited memory bandwidth, and somewhat slower on others.
+
 How much the cache quantization impacts the model's response quality will depend on the model and the task. Models that have a high GQA count (e.g. Qwen2) may see a larger impact on precision from quantization than models with a low GQA count.
 
 You may need to experiment with different quantization types to find the best balance between memory usage and quality.

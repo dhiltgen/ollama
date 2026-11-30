@@ -165,6 +165,12 @@ func cacheIdentity(m *manifest.Manifest, c *prefixCache, layout cacheLayout) (st
 	fmt.Fprintln(h, c.draftLookahead, mlx.GPUIsAvailable(), envconfig.Var("MLX_ENABLE_TF32"))
 	layout.writeTo(h)
 	for _, layer := range c.caches {
+		// A quantized KV layout changes what a layer's state holds. 16-bit
+		// layers write only their type, which keeps existing identities.
+		if s, ok := layer.(interface{ StorageFormat() string }); ok && s.StorageFormat() != "" {
+			fmt.Fprintf(h, "%T %s\n", layer, s.StorageFormat())
+			continue
+		}
 		fmt.Fprintf(h, "%T\n", layer)
 	}
 	return runtimeID, hex.EncodeToString(h.Sum(nil)), nil

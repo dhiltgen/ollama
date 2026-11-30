@@ -14,6 +14,9 @@ type SnapshotData struct {
 	Start, End   int
 	Cursor       int
 	SequenceAxis int
+	// Format names how Arrays are stored when a cache's configuration decides
+	// that; empty is the cache's default layout.
+	Format string `json:",omitempty"`
 }
 
 // SnapshotCodec exposes cache state without coupling disk storage to a model.
@@ -25,44 +28,46 @@ type SnapshotCodec interface {
 	RestoreData(SnapshotData, int) bool
 }
 
+// Attention caches export each side's planes, keys first: one array per side
+// when 16-bit, else the quantized planes named by Format.
+
 func (c *KVCache) SnapshotData(snapshot Snapshot) SnapshotData {
 	if snapshot == nil {
-		return SnapshotData{Arrays: c.State(), End: c.offset, SequenceAxis: 2}
+		return SnapshotData{Arrays: c.State(), End: c.offset, SequenceAxis: 2, Format: c.quant.record().format()}
 	}
 	s := snapshot.(*kvSnapshot)
 	k, v := s.keys, s.values
 	if s.cache != nil {
-		k = s.cache.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(s.fromOffset, s.toOffset), mlx.Slice())
-		v = s.cache.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(s.fromOffset, s.toOffset), mlx.Slice())
+		k, v = s.cache.keys.slice(s.fromOffset, s.toOffset), s.cache.values.slice(s.fromOffset, s.toOffset)
 	}
-	return SnapshotData{Arrays: []*mlx.Array{k, v}, Start: s.fromOffset, End: s.toOffset, SequenceAxis: 2}
+	return SnapshotData{Arrays: kvArrays(k, v), Start: s.fromOffset, End: s.toOffset, SequenceAxis: 2, Format: s.quant.format()}
 }
 
 func (c *KVCache) RestoreData(data SnapshotData, target int) bool {
-	if !attentionData(data) || data.SequenceAxis != 2 || data.Cursor != 0 || data.Arrays[0].Dim(2) != data.End-data.Start {
+	k, v, quant, ok := c.quant.restorePlanes(data)
+	if !ok || data.SequenceAxis != 2 || data.Cursor != 0 || k.Dim(2) != data.End-data.Start {
 		return false
 	}
-	s := &kvSnapshot{keys: data.Arrays[0], values: data.Arrays[1], fromOffset: data.Start, toOffset: data.End}
+	s := &kvSnapshot{keys: k, values: v, quant: quant, fromOffset: data.Start, toOffset: data.End}
 	return c.Restore(s, target)
 }
 
 func (c *RotatingKVCache) SnapshotData(snapshot Snapshot) SnapshotData {
 	var s *rotatingSnapshot
 	if snapshot == nil {
-		state := c.State()
-		if len(state) == 0 {
+		k, v := c.live()
+		if k == nil {
 			return SnapshotData{SequenceAxis: -1}
 		}
-		s = &rotatingSnapshot{keys: state[0], values: state[1], toOffset: c.offset, idx: c.idx}
+		s = &rotatingSnapshot{keys: k, values: v, quant: c.quant.record(), toOffset: c.offset, idx: c.idx}
 	} else {
 		s = snapshot.(*rotatingSnapshot)
 	}
 	k, v := s.keys, s.values
 	if s.cache != nil {
-		k = s.cache.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(s.sliceStart, s.sliceEnd), mlx.Slice())
-		v = s.cache.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(s.sliceStart, s.sliceEnd), mlx.Slice())
+		k, v = s.cache.keys.slice(s.sliceStart, s.sliceEnd), s.cache.values.slice(s.sliceStart, s.sliceEnd)
 	}
-	data := SnapshotData{Arrays: []*mlx.Array{k, v}, Start: s.fromOffset, End: s.toOffset, Cursor: s.idx, SequenceAxis: -1}
+	data := SnapshotData{Arrays: kvArrays(k, v), Start: s.fromOffset, End: s.toOffset, Cursor: s.idx, SequenceAxis: -1, Format: s.quant.format()}
 	// A multi-token forward may retain history preceding its final window.
 	// Such storage is linear, so export only its restorable tail. A ring at
 	// decode size keeps its original order and write cursor.
@@ -76,20 +81,12 @@ func (c *RotatingKVCache) SnapshotData(snapshot Snapshot) SnapshotData {
 }
 
 func (c *RotatingKVCache) RestoreData(data SnapshotData, target int) bool {
-	if !attentionData(data) || data.SequenceAxis != -1 || data.Cursor < 0 || data.Cursor > data.Arrays[0].Dim(2) || data.Arrays[0].Dim(2) != min(data.End, c.maxSize) {
+	k, v, quant, ok := c.quant.restorePlanes(data)
+	if !ok || data.SequenceAxis != -1 || data.Cursor < 0 || data.Cursor > k.Dim(2) || k.Dim(2) != min(data.End, c.maxSize) {
 		return false
 	}
-	s := &rotatingSnapshot{keys: data.Arrays[0], values: data.Arrays[1], fromOffset: data.Start, toOffset: data.End, idx: data.Cursor}
+	s := &rotatingSnapshot{keys: k, values: v, quant: quant, fromOffset: data.Start, toOffset: data.End, idx: data.Cursor}
 	return c.Restore(s, target)
-}
-
-func attentionData(data SnapshotData) bool {
-	if !snapshotArrays(data, 2) {
-		return false
-	}
-	k, v := data.Arrays[0], data.Arrays[1]
-	// KV storage also backs index caches with floating keys and integer positions.
-	return k.NumDims() == 4 && v.NumDims() == 4 && k.Dim(0) == 1 && v.Dim(0) == 1 && k.Dim(1) == v.Dim(1) && k.Dim(2) == v.Dim(2)
 }
 
 func (c *RecurrentCache) SnapshotData(snapshot Snapshot) SnapshotData {

@@ -22,7 +22,8 @@ type Attention interface {
 }
 
 type KVCache struct {
-	keys, values *mlx.Array
+	keys, values kvBuffer
+	quant        kvQuant
 	scope        *mlx.Scope
 	offset       int
 	step         int
@@ -36,20 +37,20 @@ type KVCache struct {
 }
 
 func NewKVCache() *KVCache {
-	return &KVCache{step: 256, scope: mlx.NewScope()}
+	return &KVCache{step: 256, scope: mlx.NewScope(), quant: kvQuant{requested: defaultKVQuantization()}}
 }
 
 // Assumes B = 1; heterogeneous batches are not supported.
 func (c *KVCache) Update(_ *batch.Batch, keys, values *mlx.Array) *nn.KVHistory {
 	start := c.offset
-	newK, newV := c.appendKV(keys, values)
+	newK, newV := c.appendKV(c.quant.block(keys, values))
 	c.captureLazySnapshots(start, c.offset)
-	return nn.NewKVHistory(newK, newV, nil)
+	return c.quant.history(newK, newV, nil)
 }
 
 // appendKV is the raw write path shared by Update and Restore.
-func (c *KVCache) appendKV(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
-	B, H, L, Dk, Dv := keys.Dim(0), keys.Dim(1), keys.Dim(2), keys.Dim(3), values.Dim(3)
+func (c *KVCache) appendKV(keys, values kvBuffer) (kvBuffer, kvBuffer) {
+	L := keys.Dim(2)
 
 	prev := c.offset
 
@@ -67,45 +68,56 @@ func (c *KVCache) appendKV(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
 	// Grow buffer if needed
 	if c.keys == nil || (prev+L) > c.keys.Dim(2) {
 		steps := (c.step + L - 1) / c.step
-		newKeys := mlx.Zeros(keys.DType(), B, H, steps*c.step, Dk)
-		newValues := mlx.Zeros(values.DType(), B, H, steps*c.step, Dv)
+		newKeys := keys.zeroCapacity(steps * c.step)
+		newValues := values.zeroCapacity(steps * c.step)
 
 		if c.keys != nil {
 			if prev%c.step != 0 {
-				c.keys.Set(c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, prev), mlx.Slice()))
-				c.values.Set(c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, prev), mlx.Slice()))
+				c.keys.set(c.keys.slice(0, prev))
+				c.values.set(c.values.slice(0, prev))
 			}
-			c.keys.Set(c.keys.Concatenate(2, newKeys))
-			c.values.Set(c.values.Concatenate(2, newValues))
+			c.keys.set(c.keys.concat(newKeys))
+			c.values.set(c.values.concat(newValues))
 		} else {
 			c.keys, c.values = newKeys, newValues
-			c.scope.Attach(c.keys, c.values)
+			c.scope.Attach(kvArrays(c.keys, c.values)...)
 		}
 	}
 
 	c.offset += L
-	c.keys.Set(c.keys.SliceUpdate(keys, mlx.Slice(), mlx.Slice(), mlx.Slice(prev, c.offset), mlx.Slice()))
-	c.values.Set(c.values.SliceUpdate(values, mlx.Slice(), mlx.Slice(), mlx.Slice(prev, c.offset), mlx.Slice()))
+	c.keys.set(c.keys.sliceUpdate(keys, prev, c.offset))
+	c.values.set(c.values.sliceUpdate(values, prev, c.offset))
 
-	return c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, c.offset), mlx.Slice()),
-		c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, c.offset), mlx.Slice())
+	return c.keys.slice(0, c.offset), c.values.slice(0, c.offset)
+}
+
+// live returns the buffers sliced to the valid range.
+func (c *KVCache) live() (k, v kvBuffer) {
+	if c.keys == nil || c.values == nil {
+		return nil, nil
+	}
+	return c.keys.slice(0, c.offset), c.values.slice(0, c.offset)
 }
 
 // View returns the current cache contents as attention history without writing.
 func (c *KVCache) View(_ *batch.Batch) *nn.KVHistory {
-	state := c.State()
-	return nn.NewKVHistory(state[0], state[1], nil)
+	k, v := c.live()
+	if k == nil {
+		return nn.NewKVHistory(nil, nil, nil)
+	}
+	return c.quant.history(k, v, nil)
 }
 
 func (c *KVCache) State() []*mlx.Array {
-	if c.keys == nil || c.values == nil {
+	k, v := c.live()
+	if k == nil {
 		return nil
 	}
-	return []*mlx.Array{
-		c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, c.offset), mlx.Slice()),
-		c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, c.offset), mlx.Slice()),
-	}
+	return kvArrays(k, v)
 }
+
+// StorageFormat names the configured KV storage, empty for 16-bit.
+func (c *KVCache) StorageFormat() string { return c.quant.storageFormat() }
 
 func (c *KVCache) PrepareSnapshots(offsets []int) { c.snapshots.prepare(c.offset, offsets) }
 func (c *KVCache) TakeSnapshots() []Snapshot      { return c.snapshots.take() }
@@ -133,8 +145,9 @@ func (c *KVCache) captureLazySnapshots(start, end int) {
 // it overwrites or frees those slots, after which the snapshot is independent
 // and cache is nil.
 type kvSnapshot struct {
-	keys, values         *mlx.Array
-	scope                *mlx.Scope // holds keys and values once copied out
+	keys, values         kvBuffer
+	quant                kvQuantRecord // storage the planes were taken with
+	scope                *mlx.Scope    // holds keys and values once copied out
 	fromOffset, toOffset int
 	cache                *KVCache // issuer while lazy; nil once copied out
 
@@ -186,14 +199,14 @@ func (s *kvSnapshot) copyOut() {
 	}
 	c := s.cache
 	copies := mlx.ScopedAsyncEval(func() []*mlx.Array {
-		kSlice := c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(s.fromOffset, s.toOffset), mlx.Slice())
-		vSlice := c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(s.fromOffset, s.toOffset), mlx.Slice())
-		return []*mlx.Array{mlx.Contiguous(kSlice, false), mlx.Contiguous(vSlice, false)}
+		kSlice := c.keys.slice(s.fromOffset, s.toOffset)
+		vSlice := c.values.slice(s.fromOffset, s.toOffset)
+		return kvArrays(kSlice.contiguous(), vSlice.contiguous())
 	})
 	s.scope = mlx.NewScope()
 	s.scope.Attach(copies...)
 
-	s.keys, s.values = copies[0], copies[1]
+	s.keys, s.values = splitKV(copies, s.quant.keys, s.quant.values)
 	c.dropLazySnapshot(s)
 	s.cache = nil
 
@@ -226,6 +239,7 @@ func (c *KVCache) lazySnapshot(fromOffset, toOffset int) Snapshot {
 		fromOffset: fromOffset,
 		toOffset:   toOffset,
 		cache:      c,
+		quant:      c.quant.record(),
 	}
 	c.addLazySnapshot(s)
 	return s
@@ -261,12 +275,13 @@ func (c *KVCache) Restore(snapshot Snapshot, target int) bool {
 
 	// Copy into this cache directly. A lazy peer snapshot can remain lazy:
 	// the slice holds its source arrays until our write has evaluated.
+	c.quant.adopt(snap.quant)
 	c.offset = snap.fromOffset
 	mlx.Scoped(func() {
 		keys, values := snap.keys, snap.values
 		if snap.cache != nil {
-			keys = snap.cache.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(snap.fromOffset, snap.toOffset), mlx.Slice())
-			values = snap.cache.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(snap.fromOffset, snap.toOffset), mlx.Slice())
+			keys = snap.cache.keys.slice(snap.fromOffset, snap.toOffset)
+			values = snap.cache.values.slice(snap.fromOffset, snap.toOffset)
 		}
 		c.appendKV(keys, values)
 	})
@@ -295,7 +310,7 @@ func (c *KVCache) Merge(parent, child Snapshot) Snapshot {
 	// Two adjacent lazy snapshots into the same live buffer merge by arithmetic:
 	// the combined range [p.from, ch.to) is a single contiguous snapshot, no copy.
 	if p.keys == nil && ch.keys == nil && p.cache == ch.cache && p.toOffset == ch.fromOffset {
-		merged := &kvSnapshot{fromOffset: p.fromOffset, toOffset: ch.toOffset, cache: p.cache}
+		merged := &kvSnapshot{fromOffset: p.fromOffset, toOffset: ch.toOffset, cache: p.cache, quant: p.quant}
 		p.cache.addLazySnapshot(merged)
 		p.Close()
 		ch.Close()
@@ -311,15 +326,16 @@ func (c *KVCache) Merge(parent, child Snapshot) Snapshot {
 		scope:      mlx.NewScope(),
 		fromOffset: p.fromOffset,
 		toOffset:   ch.toOffset,
+		quant:      p.quant,
 	}
 	joined := mlx.ScopedAsyncEval(func() []*mlx.Array {
-		joined := []*mlx.Array{p.keys.Concatenate(2, ch.keys), p.values.Concatenate(2, ch.values)}
+		joined := kvArrays(p.keys.concat(ch.keys), p.values.concat(ch.values))
 		p.Close()
 		ch.Close()
 		return joined
 	})
 	merged.scope.Attach(joined...)
-	merged.keys, merged.values = joined[0], joined[1]
+	merged.keys, merged.values = splitKV(joined, merged.quant.keys, merged.quant.values)
 
 	return merged
 }
@@ -340,30 +356,30 @@ func (c *KVCache) Split(snapshot Snapshot, at int) (Snapshot, Snapshot) {
 
 	// Lazy: split is pure arithmetic into two adjacent lazy snapshots.
 	if snap.keys == nil {
-		p := &kvSnapshot{fromOffset: snap.fromOffset, toOffset: at, cache: snap.cache}
-		ch := &kvSnapshot{fromOffset: at, toOffset: snap.toOffset, cache: snap.cache}
+		p := &kvSnapshot{fromOffset: snap.fromOffset, toOffset: at, cache: snap.cache, quant: snap.quant}
+		ch := &kvSnapshot{fromOffset: at, toOffset: snap.toOffset, cache: snap.cache, quant: snap.quant}
 		snap.cache.addLazySnapshot(p)
 		snap.cache.addLazySnapshot(ch)
 		snap.Close()
 		return p, ch
 	}
 
-	p := &kvSnapshot{scope: mlx.NewScope(), fromOffset: snap.fromOffset, toOffset: at}
-	ch := &kvSnapshot{scope: mlx.NewScope(), fromOffset: at, toOffset: snap.toOffset}
+	p := &kvSnapshot{scope: mlx.NewScope(), fromOffset: snap.fromOffset, toOffset: at, quant: snap.quant}
+	ch := &kvSnapshot{scope: mlx.NewScope(), fromOffset: at, toOffset: snap.toOffset, quant: snap.quant}
+	planes := len(snap.keys) + len(snap.values)
 	halves := mlx.ScopedAsyncEval(func() []*mlx.Array {
-		halves := []*mlx.Array{
-			mlx.Contiguous(snap.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, splitIdx), mlx.Slice()), false),
-			mlx.Contiguous(snap.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, splitIdx), mlx.Slice()), false),
-			mlx.Contiguous(snap.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(splitIdx, seqLen), mlx.Slice()), false),
-			mlx.Contiguous(snap.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(splitIdx, seqLen), mlx.Slice()), false),
-		}
+		var halves []*mlx.Array
+		halves = append(halves, snap.keys.slice(0, splitIdx).contiguous()...)
+		halves = append(halves, snap.values.slice(0, splitIdx).contiguous()...)
+		halves = append(halves, snap.keys.slice(splitIdx, seqLen).contiguous()...)
+		halves = append(halves, snap.values.slice(splitIdx, seqLen).contiguous()...)
 		snap.Close()
 		return halves
 	})
-	p.scope.Attach(halves[0], halves[1])
-	ch.scope.Attach(halves[2], halves[3])
-	p.keys, p.values = halves[0], halves[1]
-	ch.keys, ch.values = halves[2], halves[3]
+	p.scope.Attach(halves[:planes]...)
+	ch.scope.Attach(halves[planes:]...)
+	p.keys, p.values = splitKV(halves[:planes], p.quant.keys, p.quant.values)
+	ch.keys, ch.values = splitKV(halves[planes:], ch.quant.keys, ch.quant.values)
 
 	return p, ch
 }
@@ -379,6 +395,7 @@ func (c *KVCache) Free() {
 	c.keys, c.values = nil, nil
 	c.offset = 0
 	c.snapshots = pendingSnapshots{}
+	c.quant.reset()
 }
 
 func (c *KVCache) Offset() int { return c.offset }

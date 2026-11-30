@@ -190,9 +190,9 @@ func CopyBytes(c Cache) int {
 	var state []*mlx.Array
 	switch c := c.(type) {
 	case *KVCache:
-		state = []*mlx.Array{c.keys, c.values}
+		state = kvArrays(c.keys, c.values)
 	case *RotatingKVCache:
-		state = []*mlx.Array{c.keys, c.values}
+		state = kvArrays(c.keys, c.values)
 	default:
 		state = c.State()
 	}

@@ -59,7 +59,7 @@ func TestPendingSnapshotCopiesAcrossBoundaries(t *testing.T) {
 							if s.cache != nil || s.keys == nil {
 								t.Fatal("overwrite did not materialize every snapshot")
 							}
-							if got := s.keys.Floats()[0]; got != float32(i*64) {
+							if got := s.keys[0].Floats()[0]; got != float32(i*64) {
 								t.Fatalf("snapshot %d overwritten: %v", i, got)
 							}
 							beforeClose := mlx.ActiveMemory()

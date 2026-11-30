@@ -44,8 +44,9 @@ func (h *KVHistory) withMLAValues(valueDim int) *KVHistory {
 		}
 		return NewRowKVHistory(rows)
 	}
-	v := h.k.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, valueDim))
-	return NewKVHistory(h.k, v, h.applier)
+	k := h.K()
+	v := k.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, valueDim))
+	return NewKVHistory(k, v, h.applier)
 }
 
 // WithKV supplies explicit K/V tensors for the no-cache path. kLens
@@ -100,28 +101,37 @@ func ScaledDotProductAttention(b *batch.Batch, q *mlx.Array, scale float32, opts
 
 	k, v := cfg.k, cfg.v
 	var applier MaskApplier
+	var quant *quantizedKV
 	if cfg.history != nil {
-		k = cfg.history.K()
-		v = cfg.history.V()
 		applier = cfg.history.applier
+		// Composing reads the quantized planes directly, so skip the lazy
+		// whole-history dequantize when this call can compose.
+		quant = cfg.history.composedQuantized(q.Dim(1), b.InputIDs.Dim(1), q.Dim(3))
+		if quant == nil {
+			k = cfg.history.K()
+			v = cfg.history.V()
+		}
 	}
 
 	inputs := dispatchInputs{
 		batch:   b,
 		mask:    cfg.mask,
 		applier: applier,
-		K:       k.Dim(2),
-		dtype:   k.DType(),
 		kLens:   newKLensKey(cfg.kLens),
+	}
+	if quant != nil {
+		inputs.K, inputs.dtype, inputs.quantized = quant.k.Data.Dim(2), quant.dtype, true
+	} else {
+		inputs.K, inputs.dtype = k.Dim(2), k.DType()
 	}
 
 	if cached, ok := b.Memo.Get(inputs); ok {
-		return cached.(sdpaDispatch).run(q, k, v, scale, cfg.sinks)
+		return cached.(sdpaDispatch).run(q, quant, k, v, scale, cfg.sinks)
 	}
 
 	d := inputs.resolve()
 	b.Memo.Put(inputs, d)
-	return d.run(q, k, v, scale, cfg.sinks)
+	return d.run(q, quant, k, v, scale, cfg.sinks)
 }
 
 // sdpaDispatch is the resolved kernel call for a given SDPA key —
@@ -135,12 +145,18 @@ type sdpaDispatch struct {
 	// window is the kernel-enforced sliding-window size; zero means full
 	// context, translated to the kernel's window_size convention at run.
 	window int
+	// quantized selects composed attention over the history's quantized
+	// planes instead of the fast SDPA kernel.
+	quantized bool
 }
 
 // run dispatches the resolved kernel call with optional attention sinks.
 // The C binding requires -1 for "no window" while the dispatch's zero value
 // means the same, so translate here.
-func (d sdpaDispatch) run(q, k, v *mlx.Array, scale float32, sinks *mlx.Array) *mlx.Array {
+func (d sdpaDispatch) run(q *mlx.Array, quant *quantizedKV, k, v *mlx.Array, scale float32, sinks *mlx.Array) *mlx.Array {
+	if d.quantized {
+		return composedAttention(q, quant, scale, d.arr, d.queryValid, sinks)
+	}
 	window := d.window
 	if window == 0 {
 		window = mlx.FastSDPANoWindow
@@ -173,12 +189,13 @@ func (d sdpaDispatch) run(q, k, v *mlx.Array, scale float32, sinks *mlx.Array) *
 // WithKVHistory sets applier (which owns any K-padding in its output
 // space) and leaves kLens ""; WithKV sets kLens and leaves applier nil.
 type dispatchInputs struct {
-	batch   *batch.Batch
-	mask    AttentionMask
-	applier MaskApplier
-	K       int
-	dtype   mlx.DType
-	kLens   kLensKey
+	batch     *batch.Batch
+	mask      AttentionMask
+	applier   MaskApplier
+	K         int
+	dtype     mlx.DType
+	kLens     kLensKey
+	quantized bool
 }
 
 // kLensKey is a comparable encoding of an int32 slice (four bytes
@@ -225,6 +242,10 @@ func (inputs dispatchInputs) resolve() sdpaDispatch {
 	padding := QPaddingMask(inputs.batch, inputs.dtype)
 	mask := inputs.mask.Intersect(padding)
 
+	if inputs.quantized {
+		return inputs.resolveComposed(mask, padding)
+	}
+
 	if inputs.applier != nil {
 		// Native sliding-window dispatch: when the composed mask is pure
 		// causal, the kernel enforces the cache's sliding restriction
@@ -262,6 +283,37 @@ func (inputs dispatchInputs) resolve() sdpaDispatch {
 	}
 }
 
+// resolveComposed picks the mask for composed attention. The composed path has
+// no kernel window or flag-mode softmax, so the cache's storage restriction has
+// to reach it as a materialized mask — never as the native-window shortcut.
+func (inputs dispatchInputs) resolveComposed(mask, padding AttentionMask) sdpaDispatch {
+	d := sdpaDispatch{quantized: true}
+	if inputs.applier != nil {
+		mask = inputs.applier.ApplyMask(mask)
+	}
+	if mask.IsZero() {
+		return d
+	}
+	if mask.IsCausal() && inputs.batch.InputIDs.Dim(1) == 1 {
+		// As on the fast path, causal adds nothing at a single query row.
+		return d
+	}
+	if inputs.applier == nil && mask.IsCausal() {
+		// A full-attention cache with a pure causal mask needs no host-built
+		// tensor: the whole contribution is the L x K corner the device builds
+		// from the sequence offsets. AsArray's host loop is hundreds of
+		// microseconds per forward at a long context, and this call composes
+		// only when the plane traffic is worth a materialized score tensor.
+		d.arr = causalMaskDevice(inputs.batch, inputs.K, inputs.dtype)
+		return d
+	}
+	d.arr = mask.AsArray(inputs.batch, inputs.K, inputs.dtype)
+	if padding.array != nil {
+		d.queryValid = padding.array.Equal(mlx.FromValue(float32(0)))
+	}
+	return d
+}
+
 // MaskApplier composes a cache's storage-mask contribution onto a
 // fully-composed logical mask. The returned mask may live in the
 // applier's own coordinate system (e.g. a rotated or compacted K layout),
@@ -293,6 +345,7 @@ type MaskApplier interface {
 // the cache's storage mask onto the caller's model mask.
 type KVHistory struct {
 	k, v    *mlx.Array
+	quant   *quantizedKV // when set, k and v are its lazily dequantized form
 	applier MaskApplier
 	rows    []*KVHistory
 }
@@ -332,6 +385,7 @@ func (h *KVHistory) K() *mlx.Array {
 	if h.rows != nil {
 		panic("nn.KVHistory.K: independent row histories require ScaledDotProductAttention")
 	}
+	h.dequantize()
 	return h.k
 }
 
@@ -345,6 +399,7 @@ func (h *KVHistory) V() *mlx.Array {
 	if h.rows != nil {
 		panic("nn.KVHistory.V: independent row histories require ScaledDotProductAttention")
 	}
+	h.dequantize()
 	return h.v
 }
 
@@ -583,8 +638,7 @@ func (m AttentionMask) AsArray(b *batch.Batch, K int, dtype mlx.DType) *mlx.Arra
 		return m.array.AsType(dtype)
 	}
 	if m.causal && m.deviceCausal && m.relaxations == nil {
-		q, k := attentionPositions(b, K)
-		out := mlx.ExpandDims(mlx.Where(q.Less(k), mlx.FromValue(float32(math.Inf(-1))), mlx.FromValue(float32(0))), 1)
+		out := causalMaskDevice(b, K, mlx.DTypeFloat32)
 		if m.array != nil {
 			out = mlx.Add(out, m.array)
 		}
@@ -644,6 +698,14 @@ func (m AttentionMask) AsArray(b *batch.Batch, K int, dtype mlx.DType) *mlx.Arra
 		out = out.AsType(dtype)
 	}
 	return out
+}
+
+// causalMaskDevice builds the additive [B, 1, L, K] causal mask on the device
+// from the sequence offsets, without the host loop AsArray runs. It is the
+// tensor DeviceCausalMask materializes with no other contribution.
+func causalMaskDevice(b *batch.Batch, K int, dtype mlx.DType) *mlx.Array {
+	q, k := attentionPositions(b, K)
+	return mlx.ExpandDims(mlx.Where(q.Less(k), mlx.FromValue(float32(math.Inf(-1))), mlx.FromValue(float32(0))).AsType(dtype), 1)
 }
 
 // attentionPositions builds broadcastable logical Q and K coordinates. Only

@@ -216,6 +216,45 @@ func TestDeviceSlidingMaskMatchesHost(t *testing.T) {
 	})
 }
 
+// TestCausalMaskDeviceMatchesHost pins the device-built causal mask the
+// composed path uses at L>1 against the host loop, over query blocks that sit
+// wholly inside the key window and blocks whose window starts above zero.
+func TestCausalMaskDeviceMatchesHost(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		for _, tc := range []struct {
+			offsets []int32
+			L, K    int
+		}{
+			{[]int32{0}, 2, 2},
+			{[]int32{2}, 2, 4},
+			{[]int32{8}, 4, 8},
+			{[]int32{1024}, 4, 16},
+			{[]int32{1024}, 8, 8},
+			{[]int32{0, 1024}, 8, 12},
+			{[]int32{0}, 8, 3},
+			{[]int32{4096, 7, 900}, 8, 512},
+		} {
+			for _, dtype := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
+				b := newBatch(tc.offsets, tc.L, nil)
+				host := hostFloats(CausalMask().AsArray(b, tc.K, dtype))
+				device := causalMaskDevice(b, tc.K, dtype)
+				if device.DType() != dtype {
+					t.Fatalf("offsets=%v L=%d K=%d: device mask is %v, want %v", tc.offsets, tc.L, tc.K, device.DType(), dtype)
+				}
+				got := hostFloats(device)
+				if len(host) != len(got) {
+					t.Fatalf("offsets=%v L=%d K=%d %v: host %d values, device %d", tc.offsets, tc.L, tc.K, dtype, len(host), len(got))
+				}
+				for i := range host {
+					if !sameF(host[i], got[i]) {
+						t.Fatalf("offsets=%v L=%d K=%d %v index=%d: host=%v device=%v", tc.offsets, tc.L, tc.K, dtype, i, host[i], got[i])
+					}
+				}
+			}
+		}
+	})
+}
+
 func TestAttentionMaskRelaxLazy(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		// Relax must not materialize a tensor — the perf invariant the

@@ -12,7 +12,8 @@ import (
 
 // RotatingKVCache implements sliding window attention with bounded memory.
 type RotatingKVCache struct {
-	keys, values *mlx.Array
+	keys, values kvBuffer
+	quant        kvQuant
 	scope        *mlx.Scope
 	offset       int
 	step         int
@@ -31,7 +32,12 @@ type RotatingKVCache struct {
 }
 
 func NewRotatingKVCache(maxSize int) *RotatingKVCache {
-	return &RotatingKVCache{maxSize: maxSize, step: 256, scope: mlx.NewScope()}
+	return &RotatingKVCache{
+		maxSize: maxSize,
+		step:    256,
+		scope:   mlx.NewScope(),
+		quant:   kvQuant{requested: defaultKVQuantization()},
+	}
 }
 
 // NewOrderedWindowKVCache keeps the keys in sequence order for both single
@@ -56,33 +62,35 @@ const orderedAppendRows = 8
 // Assumes B = 1; heterogeneous batches are not supported.
 func (c *RotatingKVCache) Update(b *batch.Batch, keys, values *mlx.Array) *nn.KVHistory {
 	start := c.offset
-	inPlace := c.ordered && keys.Dim(2) <= orderedAppendRows
+	k, v := c.quant.block(keys, values)
+	L := k.Dim(2)
+	inPlace := c.ordered && L <= orderedAppendRows
 	c.captureStartBoundary(start, inPlace)
 
-	linearized := keys.Dim(2) > 1 || c.ordered
-	var newK, newV *mlx.Array
+	linearized := L > 1 || c.ordered
+	var newK, newV kvBuffer
 	switch {
 	case inPlace:
-		newK, newV = c.appendOrdered(keys, values)
+		newK, newV = c.appendOrdered(k, v)
 	case linearized:
-		newK, newV = c.concat(keys, values)
+		newK, newV = c.concat(k, v)
 	default:
-		newK, newV = c.update(keys, values)
+		newK, newV = c.update(k, v)
 	}
 
 	c.captureLazySnapshots(start, c.offset, linearized)
-	return nn.NewKVHistory(newK, newV, rotatingApplier{
+	return c.quant.history(newK, newV, rotatingApplier{
 		b:       b,
 		K:       newK.Dim(2),
-		L:       keys.Dim(2),
+		L:       L,
 		window:  c.maxSize,
 		ringIdx: c.idx,
 		ordered: c.ordered,
-		dtype:   keys.DType(),
+		dtype:   c.quant.dtype,
 	})
 }
 
-func (c *RotatingKVCache) concat(keys, values *mlx.Array) (newK *mlx.Array, newV *mlx.Array) {
+func (c *RotatingKVCache) concat(keys, values kvBuffer) (newK kvBuffer, newV kvBuffer) {
 	logutil.Trace("(*RotatingKVCache).concat", "keys_dim", keys.Dims(), "values_dim", values.Dims(), "offset", c.offset, "idx", c.idx, "max_size", c.maxSize)
 
 	// Freeze outstanding lazy snapshots: the linearize/trim/concat below
@@ -90,38 +98,38 @@ func (c *RotatingKVCache) concat(keys, values *mlx.Array) (newK *mlx.Array, newV
 	c.copyOutLazySnapshots()
 
 	if c.keys == nil {
-		c.keys, c.values = keys.Clone(), values.Clone()
-		c.scope.Attach(c.keys, c.values)
+		c.keys, c.values = keys.clone(), values.clone()
+		c.scope.Attach(kvArrays(c.keys, c.values)...)
 	} else {
 		if c.idx < c.keys.Dim(2) {
 			if c.offset <= c.maxSize || c.ordered {
 				// Not yet wrapped (an ordered buffer never wraps): slots
 				// [c.idx, Dim) are grow padding, spare capacity or stale
 				// post-rewind data, not live window content.
-				c.keys.Set(c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, c.idx), mlx.Slice()))
-				c.values.Set(c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, c.idx), mlx.Slice()))
+				c.keys.set(c.keys.slice(0, c.idx))
+				c.values.set(c.values.slice(0, c.idx))
 			} else {
 				// Wrapped: logical order is slots[idx..Dim) then slots[0..idx).
 				// Linearize so the trim + concat below operate on contiguous
 				// positions and preserve the last (maxSize - 1) old tokens.
-				tailK := c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(c.idx, c.keys.Dim(2)), mlx.Slice())
-				tailV := c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(c.idx, c.values.Dim(2)), mlx.Slice())
-				headK := c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, c.idx), mlx.Slice())
-				headV := c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, c.idx), mlx.Slice())
-				c.keys.Set(tailK.Concatenate(2, headK))
-				c.values.Set(tailV.Concatenate(2, headV))
+				tailK := c.keys.slice(c.idx, c.keys.Dim(2))
+				tailV := c.values.slice(c.idx, c.values.Dim(2))
+				headK := c.keys.slice(0, c.idx)
+				headV := c.values.slice(0, c.idx)
+				c.keys.set(tailK.concat(headK))
+				c.values.set(tailV.concat(headV))
 				c.idx = c.keys.Dim(2)
 			}
 		}
 
 		// Trim to max_size to maintain sliding window
 		if trim := c.idx - c.maxSize + 1; trim > 0 {
-			c.keys.Set(c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(trim, c.keys.Dim(2)), mlx.Slice()))
-			c.values.Set(c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(trim, c.values.Dim(2)), mlx.Slice()))
+			c.keys.set(c.keys.slice(trim, c.keys.Dim(2)))
+			c.values.set(c.values.slice(trim, c.values.Dim(2)))
 		}
 
-		c.keys.Set(c.keys.Concatenate(2, keys))
-		c.values.Set(c.values.Concatenate(2, values))
+		c.keys.set(c.keys.concat(keys))
+		c.values.set(c.values.concat(values))
 	}
 
 	c.offset += keys.Dim(2)
@@ -132,7 +140,7 @@ func (c *RotatingKVCache) concat(keys, values *mlx.Array) (newK *mlx.Array, newV
 // appendOrdered writes a short block after an ordered buffer's live rows and
 // returns a view of the window concat would build: up to maxSize-1 earlier
 // keys followed by the block.
-func (c *RotatingKVCache) appendOrdered(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
+func (c *RotatingKVCache) appendOrdered(keys, values kvBuffer) (kvBuffer, kvBuffer) {
 	L := keys.Dim(2)
 	if c.keys == nil || c.idx+L > c.keys.Dim(2) {
 		c.compactOrdered(keys, values, L)
@@ -145,18 +153,17 @@ func (c *RotatingKVCache) appendOrdered(keys, values *mlx.Array) (*mlx.Array, *m
 	}
 	first := c.idx - min(c.idx, c.maxSize-1)
 	end := c.idx + L
-	c.keys.Set(c.keys.SliceUpdate(keys, mlx.Slice(), mlx.Slice(), mlx.Slice(c.idx, end), mlx.Slice()))
-	c.values.Set(c.values.SliceUpdate(values, mlx.Slice(), mlx.Slice(), mlx.Slice(c.idx, end), mlx.Slice()))
+	c.keys.set(c.keys.sliceUpdate(keys, c.idx, end))
+	c.values.set(c.values.sliceUpdate(values, c.idx, end))
 	c.offset += L
 	c.idx = end
-	return c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(first, end), mlx.Slice()),
-		c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(first, end), mlx.Slice())
+	return c.keys.slice(first, end), c.values.slice(first, end)
 }
 
 // compactOrdered moves the newest full window to the front of a new buffer
 // with room for at least n more rows. Lazy snapshots of kept rows move with
 // them; others are copied out first.
-func (c *RotatingKVCache) compactOrdered(keys, values *mlx.Array, n int) {
+func (c *RotatingKVCache) compactOrdered(keys, values kvBuffer, n int) {
 	keep := min(c.idx, c.maxSize)
 	drop := c.idx - keep
 	for _, s := range slices.Clone(c.lazySnapshots) {
@@ -167,54 +174,53 @@ func (c *RotatingKVCache) compactOrdered(keys, values *mlx.Array, n int) {
 			s.sliceEnd -= drop
 		}
 	}
-	B, H, spare := keys.Dim(0), keys.Dim(1), max(n, c.step)
-	newK := mlx.Zeros(keys.DType(), B, H, spare, keys.Dim(3))
-	newV := mlx.Zeros(values.DType(), B, H, spare, values.Dim(3))
+	spare := max(n, c.step)
+	newK := keys.zeroCapacity(spare)
+	newV := values.zeroCapacity(spare)
 	if c.keys == nil {
 		c.keys, c.values = newK, newV
-		c.scope.Attach(c.keys, c.values)
+		c.scope.Attach(kvArrays(c.keys, c.values)...)
 		return
 	}
 	if keep > 0 {
-		kept := mlx.Slice(drop, c.idx)
-		newK = c.keys.Slice(mlx.Slice(), mlx.Slice(), kept, mlx.Slice()).Concatenate(2, newK)
-		newV = c.values.Slice(mlx.Slice(), mlx.Slice(), kept, mlx.Slice()).Concatenate(2, newV)
+		newK = c.keys.slice(drop, c.idx).concat(newK)
+		newV = c.values.slice(drop, c.idx).concat(newV)
 	}
-	c.keys.Set(newK)
-	c.values.Set(newV)
+	c.keys.set(newK)
+	c.values.set(newV)
 	c.idx = keep
 }
 
-func (c *RotatingKVCache) update(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
+func (c *RotatingKVCache) update(keys, values kvBuffer) (kvBuffer, kvBuffer) {
 	logutil.Trace("(*RotatingKVCache).update", "keys_dim", keys.Dims(), "values_dim", values.Dims(), "offset", c.offset, "idx", c.idx, "max_size", c.maxSize)
 
 	// Freeze outstanding lazy snapshots: the trim/rotate/SliceUpdate below
 	// overwrites the slots they name.
 	c.copyOutLazySnapshots()
 
-	B, H, L, Dk, Dv := keys.Dim(0), keys.Dim(1), keys.Dim(2), keys.Dim(3), values.Dim(3)
+	L := keys.Dim(2)
 
 	prev := c.offset
 
 	// Grow buffer if not yet at max
 	if c.keys == nil || (prev >= c.keys.Dim(2) && c.keys.Dim(2) < c.maxSize) {
 		newSize := min(c.step, c.maxSize-prev)
-		newKeys := mlx.Zeros(keys.DType(), B, H, newSize, Dk)
-		newValues := mlx.Zeros(values.DType(), B, H, newSize, Dv)
+		newKeys := keys.zeroCapacity(newSize)
+		newValues := values.zeroCapacity(newSize)
 		if c.keys != nil {
-			c.keys.Set(c.keys.Concatenate(2, newKeys))
-			c.values.Set(c.values.Concatenate(2, newValues))
+			c.keys.set(c.keys.concat(newKeys))
+			c.values.set(c.values.concat(newValues))
 		} else {
 			c.keys, c.values = newKeys, newValues
-			c.scope.Attach(c.keys, c.values)
+			c.scope.Attach(kvArrays(c.keys, c.values)...)
 		}
 		c.idx = prev
 	}
 
 	// Trim to max_size to maintain sliding window
 	if trim := c.keys.Dim(2) - c.maxSize; trim > 0 {
-		c.keys.Set(c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(trim, c.keys.Dim(2)), mlx.Slice()))
-		c.values.Set(c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(trim, c.values.Dim(2)), mlx.Slice()))
+		c.keys.set(c.keys.slice(trim, c.keys.Dim(2)))
+		c.values.set(c.values.slice(trim, c.values.Dim(2)))
 		c.idx = c.maxSize
 	}
 
@@ -223,15 +229,14 @@ func (c *RotatingKVCache) update(keys, values *mlx.Array) (*mlx.Array, *mlx.Arra
 		c.idx = 0
 	}
 
-	c.keys.Set(c.keys.SliceUpdate(keys, mlx.Slice(), mlx.Slice(), mlx.Slice(c.idx, c.idx+L), mlx.Slice()))
-	c.values.Set(c.values.SliceUpdate(values, mlx.Slice(), mlx.Slice(), mlx.Slice(c.idx, c.idx+L), mlx.Slice()))
+	c.keys.set(c.keys.sliceUpdate(keys, c.idx, c.idx+L))
+	c.values.set(c.values.sliceUpdate(values, c.idx, c.idx+L))
 
 	c.offset += L
 	c.idx += L
 
 	validLen := min(c.offset, c.maxSize)
-	return c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, validLen), mlx.Slice()),
-		c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, validLen), mlx.Slice())
+	return c.keys.slice(0, validLen), c.values.slice(0, validLen)
 }
 
 // View returns the current cache contents as a read-only KV history, used by an
@@ -241,8 +246,7 @@ func (c *RotatingKVCache) update(keys, values *mlx.Array) (*mlx.Array, *mlx.Arra
 // buffer holding spare history, is already in logical order, so View trims to the trailing maxSize tokens and resets ringIdx
 // to 0, collapsing the applier's gather to identity.
 func (c *RotatingKVCache) View(b *batch.Batch) *nn.KVHistory {
-	state := c.State()
-	k, v := state[0], state[1]
+	k, v := c.live()
 	K := k.Dim(2)
 	ringIdx := c.idx
 	if K > c.maxSize {
@@ -251,42 +255,51 @@ func (c *RotatingKVCache) View(b *batch.Batch) *nn.KVHistory {
 		// in logical layout, so reset ringIdx to make the applier's gather
 		// collapse to identity.
 		start := K - c.maxSize
-		k = k.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, K), mlx.Slice())
-		v = v.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, K), mlx.Slice())
+		k = k.slice(start, K)
+		v = v.slice(start, K)
 		K = c.maxSize
 		ringIdx = 0
 	}
-	return nn.NewKVHistory(k, v, rotatingApplier{
+	return c.quant.history(k, v, rotatingApplier{
 		b:       b,
 		K:       K,
 		L:       1,
 		window:  c.maxSize,
 		ringIdx: ringIdx,
 		ordered: c.ordered,
-		dtype:   k.DType(),
+		dtype:   c.quant.dtype,
 	})
 }
 
-func (c *RotatingKVCache) State() []*mlx.Array {
+// live returns the buffers sliced to the live rows.
+func (c *RotatingKVCache) live() (k, v kvBuffer) {
 	if c.keys == nil || c.values == nil {
-		return nil
+		return nil, nil
 	}
 	liveLen := min(c.offset, c.keys.Dim(2))
 	if c.ordered {
 		liveLen = c.idx
 	}
-	return []*mlx.Array{
-		c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, liveLen), mlx.Slice()),
-		c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, liveLen), mlx.Slice()),
-	}
+	return c.keys.slice(0, liveLen), c.values.slice(0, liveLen)
 }
+
+func (c *RotatingKVCache) State() []*mlx.Array {
+	k, v := c.live()
+	if k == nil {
+		return nil
+	}
+	return kvArrays(k, v)
+}
+
+// StorageFormat names the configured KV storage, empty for 16-bit.
+func (c *RotatingKVCache) StorageFormat() string { return c.quant.storageFormat() }
 
 // replaceBuffer swaps in newK/newV as the cache's keys/values, releasing the
 // old buffer and holding the new one.
-func (c *RotatingKVCache) replaceBuffer(newK, newV *mlx.Array) {
-	c.scope.Discard(c.keys, c.values)
+func (c *RotatingKVCache) replaceBuffer(newK, newV kvBuffer) {
+	c.scope.Discard(kvArrays(c.keys, c.values)...)
 	c.keys, c.values = newK, newV
-	c.scope.Attach(c.keys, c.values)
+	c.scope.Attach(kvArrays(c.keys, c.values)...)
 }
 
 func (c *RotatingKVCache) Free() {
@@ -297,6 +310,7 @@ func (c *RotatingKVCache) Free() {
 	c.offset = 0
 	c.idx = 0
 	c.snapshots = pendingSnapshots{}
+	c.quant.reset()
 }
 
 func (c *RotatingKVCache) Offset() int { return c.offset }
@@ -365,6 +379,7 @@ func (c *RotatingKVCache) lazyRotatingSnapshot(o int) Snapshot {
 		cache:      c,
 		sliceStart: sliceStart,
 		sliceEnd:   sliceEnd,
+		quant:      c.quant.record(),
 	}
 	c.lazySnapshots = append(c.lazySnapshots, s)
 	return s
@@ -375,10 +390,11 @@ func (c *RotatingKVCache) lazyRotatingSnapshot(o int) Snapshot {
 // in logical order, and copyOut clones it into owned keys/values before a write
 // reorders or drops those slots.
 type rotatingSnapshot struct {
-	keys, values         *mlx.Array // owned window once copied out; nil while lazy
-	scope                *mlx.Scope // holds keys and values once copied out
-	fromOffset, toOffset int        // absolute offset range the window covers
-	idx                  int        // buffer write position a restore installs
+	keys, values         kvBuffer      // owned window once copied out; nil while lazy
+	quant                kvQuantRecord // storage the planes were taken with
+	scope                *mlx.Scope    // holds keys and values once copied out
+	fromOffset, toOffset int           // absolute offset range the window covers
+	idx                  int           // buffer write position a restore installs
 
 	cache                *RotatingKVCache // issuer while lazy; nil once copied out
 	sliceStart, sliceEnd int              // buffer slot range of the window while lazy
@@ -430,14 +446,14 @@ func (s *rotatingSnapshot) copyOut() {
 	}
 	c := s.cache
 	copies := mlx.ScopedAsyncEval(func() []*mlx.Array {
-		kSlice := c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(s.sliceStart, s.sliceEnd), mlx.Slice())
-		vSlice := c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(s.sliceStart, s.sliceEnd), mlx.Slice())
-		return []*mlx.Array{mlx.Contiguous(kSlice, false), mlx.Contiguous(vSlice, false)}
+		kSlice := c.keys.slice(s.sliceStart, s.sliceEnd)
+		vSlice := c.values.slice(s.sliceStart, s.sliceEnd)
+		return kvArrays(kSlice.contiguous(), vSlice.contiguous())
 	})
 	s.scope = mlx.NewScope()
 	s.scope.Attach(copies...)
 
-	s.keys, s.values = copies[0], copies[1]
+	s.keys, s.values = splitKV(copies, s.quant.keys, s.quant.values)
 	c.dropLazySnapshot(s)
 	s.cache = nil
 
@@ -468,32 +484,30 @@ func (c *RotatingKVCache) Snapshot(fromOffset int) Snapshot {
 		return nil
 	}
 
-	state, idx := c.State(), c.idx
+	k, v := c.live()
+	idx := c.idx
 	if c.ordered && idx > c.maxSize {
 		// Rows before the newest window are spare history; keep the window only.
-		window := mlx.Slice(idx-c.maxSize, idx)
-		state = []*mlx.Array{
-			state[0].Slice(mlx.Slice(), mlx.Slice(), window, mlx.Slice()),
-			state[1].Slice(mlx.Slice(), mlx.Slice(), window, mlx.Slice()),
-		}
+		k, v = k.slice(idx-c.maxSize, idx), v.slice(idx-c.maxSize, idx)
 		idx = c.maxSize
 	}
-	k, v := state[0].Clone(), state[1].Clone()
+	k, v = k.clone(), v.clone()
 	if c.ordered {
 		// An ordered buffer keeps spare capacity past its window. A view would
 		// keep all of it alive while the snapshot counts only the window, so
 		// copy the window out.
 		copies := mlx.ScopedAsyncEval(func() []*mlx.Array {
-			return []*mlx.Array{mlx.Contiguous(state[0], false), mlx.Contiguous(state[1], false)}
+			return kvArrays(k.contiguous(), v.contiguous())
 		})
-		k, v = copies[0], copies[1]
+		k, v = splitKV(copies, c.quant.keys, c.quant.values)
 	}
 	scope := mlx.NewScope()
-	scope.Attach(k, v)
+	scope.Attach(kvArrays(k, v)...)
 
 	return &rotatingSnapshot{
 		keys:       k,
 		values:     v,
+		quant:      c.quant.record(),
 		scope:      scope,
 		fromOffset: fromOffset,
 		toOffset:   c.offset,
@@ -542,6 +556,8 @@ func (c *RotatingKVCache) Restore(snapshot Snapshot, target int) bool {
 		return false
 	}
 
+	c.quant.adopt(snap.quant)
+
 	// Fast path: this cache's own still-lazy snapshot names the restored window
 	// in the live buffer, so slice it in as the new buffer (no copy) and re-point
 	// the snapshot to slots [0, liveLen), kept lazy.
@@ -553,8 +569,8 @@ func (c *RotatingKVCache) Restore(snapshot Snapshot, target int) bool {
 		liveLen := snap.sliceEnd - snap.sliceStart
 		mlx.Scoped(func() {
 			c.replaceBuffer(
-				c.keys.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(snap.sliceStart, snap.sliceEnd), mlx.Slice()),
-				c.values.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(snap.sliceStart, snap.sliceEnd), mlx.Slice()),
+				c.keys.slice(snap.sliceStart, snap.sliceEnd),
+				c.values.slice(snap.sliceStart, snap.sliceEnd),
 			)
 		})
 		snap.sliceStart, snap.sliceEnd = 0, liveLen
@@ -574,7 +590,7 @@ func (c *RotatingKVCache) Restore(snapshot Snapshot, target int) bool {
 	snap.copyOut()
 	c.copyOutLazySnapshots()
 
-	mlx.Scoped(func() { c.replaceBuffer(snap.keys.Clone(), snap.values.Clone()) })
+	mlx.Scoped(func() { c.replaceBuffer(snap.keys.clone(), snap.values.clone()) })
 	c.offset = snap.toOffset
 	c.idx = snap.idx
 

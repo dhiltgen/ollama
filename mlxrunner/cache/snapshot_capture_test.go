@@ -361,8 +361,8 @@ func TestRotatingRestoreLazyOwnSnapshotSlices(t *testing.T) {
 			if snap.keys == nil {
 				t.Fatal("following write did not copy out the re-pointed snapshot")
 			}
-			mlx.Eval(snap.keys)
-			if head := int(snap.keys.Floats()[0]) - 1; head != tc.before+accepted-min(tc.before+accepted, tc.window) {
+			mlx.Eval(snap.keys...)
+			if head := int(snap.keys[0].Floats()[0]) - 1; head != tc.before+accepted-min(tc.before+accepted, tc.window) {
 				t.Fatalf("re-pointed snapshot head tag = %d, want %d", head, tc.before+accepted-min(tc.before+accepted, tc.window))
 			}
 			got = windowTags(t, c)

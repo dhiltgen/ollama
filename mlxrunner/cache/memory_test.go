@@ -18,6 +18,14 @@ func TestEstimateMemory(t *testing.T) {
 		window.Update(b, k, k)
 		ordered.Update(b, k, k)
 		defer ordered.Free()
+		// Quantized storage is sized from its planes: per head and token, 64 8-bit
+		// values plus one 16-bit scale and one 16-bit bias for the single group.
+		quantized := NewKVCache()
+		quantized.quant.requested = kvFormats[0].q
+		k64 := mlx.Zeros(mlx.DTypeFloat16, 1, 4, 1, 64)
+		quantized.Update(b, k64, k64)
+		defer quantized.Free()
+		const quantizedPerToken = 2 * 4 * (64 + 2 + 2)
 		recurrent := NewRecurrentCache(3, 8, 2, 4, 8)
 		recurrent.Get(b, mlx.DTypeFloat16)
 		recurrent.Put(b, []*mlx.Array{recurrent.convState}, []*mlx.Array{recurrent.deltaState})
@@ -32,6 +40,7 @@ func TestEstimateMemory(t *testing.T) {
 		}{
 			{"full", full, 1024, 2, 2 * 1024 * 128},
 			{"capacity_rounding", full, 257, 0, 2 * 512 * 128},
+			{"quantized_full", quantized, 1024, 2, 2 * 1024 * quantizedPerToken},
 			{"window", window, 1024, 2, 4 * 4 * 128},
 			{"short_window", window, 2, 0, 2 * 2 * 128},
 			{"ordered_window", ordered, 1024, 2, int64(4*4+2*ordered.step) * 128},
